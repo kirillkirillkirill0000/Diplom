@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.env
+*.db
+*.log
+~$*
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+Diplom_proga/data/images/*
+Diplom_proga/data/videos/*
+!Diplom_proga/data/images/.gitkeep
+!Diplom_proga/data/videos/.gitkeep

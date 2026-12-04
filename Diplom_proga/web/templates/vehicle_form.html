@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}{% if action == 'edit' %}Изменить{% else %}Добавить{% endif %} ТС{% endblock %}
+
+{% block content %}
+<h1>{% if action == 'edit' %}Изменить ТС {{ vehicle.plate }}{% else %}Добавить транспортное средство{% endif %}</h1>
+
+<div class="card">
+    <form method="POST" class="form">
+        <div class="form-group">
+            <label for="plate">Государственный номер</label>
+            <input type="text" id="plate" name="plate" required
+                   value="{{ vehicle.plate if vehicle else '' }}"
+                   placeholder="1234АВ7"
+                   class="input">
+        </div>
+        <div class="form-group">
+            <label for="description">Описание</label>
+            <textarea id="description" name="description" rows="3"
+                      placeholder="Сотрудник №1, марка автомобиля..."
+                      class="input">{{ vehicle.description if vehicle else '' }}</textarea>
+        </div>
+        <div class="form-group">
+            <label>
+                <input type="checkbox" name="access_allowed" value="1"
+                       {% if not vehicle or vehicle.access_allowed %}checked{% endif %}>
+                Разрешён проезд (access_allowed)
+            </label>
+        </div>
+        <div class="form-group">
+            <label for="valid_from">Дата начала действия</label>
+            <input type="date" id="valid_from" name="valid_from"
+                   value="{{ vehicle.valid_from if vehicle and vehicle.valid_from else '' }}"
+                   class="input">
+            <small class="form-hint">Оставьте пустым для бессрочного разрешения</small>
+        </div>
+        <div class="form-group">
+            <label for="valid_until">Дата окончания действия</label>
+            <input type="date" id="valid_until" name="valid_until"
+                   value="{{ vehicle.valid_until if vehicle and vehicle.valid_until else '' }}"
+                   class="input">
+            <small class="form-hint">Оставьте пустым для бессрочного разрешения</small>
+        </div>
+        <div class="form-actions">
+            <button type="submit" class="btn btn-primary">
+                {% if action == 'edit' %}Сохранить{% else %}Добавить{% endif %}
+            </button>
+            <a href="{{ url_for('vehicles_list') }}" class="btn">Отмена</a>
+        </div>
+    </form>
+</div>
+{% endblock %}

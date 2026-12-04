@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}Журнал проездов{% endblock %}
+
+{% block content %}
+<h1>Журнал проездов</h1>
+
+<div class="card">
+    <form method="GET" class="filter-form">
+        <div class="filter-row">
+            <div class="form-group">
+                <label for="plate">Номер ТС</label>
+                <input type="text" id="plate" name="plate" value="{{ plate }}" placeholder="1234АВ7" class="input">
+            </div>
+            <div class="form-group">
+                <label for="date_from">Дата с</label>
+                <input type="date" id="date_from" name="date_from" value="{{ date_from }}" class="input">
+            </div>
+            <div class="form-group">
+                <label for="date_to">Дата по</label>
+                <input type="date" id="date_to" name="date_to" value="{{ date_to }}" class="input">
+            </div>
+            <div class="form-group">
+                <label for="status">Статус</label>
+                <select id="status" name="status" class="input">
+                    <option value="">Все</option>
+                    <option value="ALLOWED" {% if status_filter == 'ALLOWED' %}selected{% endif %}>Допущен</option>
+                    <option value="DENIED" {% if status_filter == 'DENIED' %}selected{% endif %}>Запрещён</option>
+                    <option value="SYSTEM_ERROR" {% if status_filter == 'SYSTEM_ERROR' %}selected{% endif %}>Ошибка системы</option>
+                    <option value="RECOGNITION_UNCERTAIN" {% if status_filter == 'RECOGNITION_UNCERTAIN' %}selected{% endif %}>Не распознан</option>
+                </select>
+            </div>
+            <div class="form-group filter-buttons">
+                <button type="submit" class="btn btn-primary">Найти</button>
+                <a href="{{ url_for('journal') }}" class="btn">Сбросить</a>
+                <a href="{{ url_for('journal_export', plate=plate, date_from=date_from, date_to=date_to, status=status_filter) }}"
+                   class="btn btn-success">Экспорт CSV</a>
+                <a href="{{ url_for('journal_export_excel', plate=plate, date_from=date_from, date_to=date_to, status=status_filter) }}"
+                   class="btn btn-success">Экспорт Excel</a>
+            </div>
+        </div>
+    </form>
+</div>
+
+<div class="card">
+    <div class="table-scroll">
+        <table>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Номер</th>
+                    <th>Статус</th>
+                    <th>Причина</th>
+                    <th>Confidence</th>
+                    <th>Score</th>
+                    <th>Направление</th>
+                    <th>Фото</th>
+                    <th>Время</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for p in passages %}
+                <tr>
+                    <td>{{ p.id }}</td>
+                    <td class="plate-text">{{ p.plate }}</td>
+                    <td>
+                        {% if p.access_status == 'ALLOWED' %}
+                            <span class="badge badge-success">Допущен</span>
+                        {% elif p.access_status == 'DENIED' %}
+                            <span class="badge badge-danger">Запрещён</span>
+                        {% elif p.access_status == 'SYSTEM_ERROR' %}
+                            <span class="badge badge-warning">Ошибка системы</span>
+                        {% elif p.access_status == 'RECOGNITION_UNCERTAIN' %}
+                            <span class="badge badge-warning">Не распознан</span>
+                        {% else %}
+                            <span class="badge badge-warning">{{ p.access_status }}</span>
+                        {% endif %}
+                    </td>
+                    <td>{{ p.access_reason or '—' }}</td>
+                    <td>{{ "%.0f%%"|format(p.confidence) if p.confidence else '—' }}</td>
+                    <td>{{ "%.1f"|format(p.score) if p.score else '—' }}</td>
+                    <td>{{ p.direction or 'UNKNOWN' }}</td>
+                    <td>
+                        {% if p.image_path %}
+                            <a href="{{ url_for('passage_photo', passage_id=p.id) }}" target="_blank" class="btn btn-sm">Кадр</a>
+                        {% endif %}
+                        {% if p.plate_image_path %}
+                            <a href="{{ url_for('passage_plate_photo', passage_id=p.id) }}" target="_blank" class="btn btn-sm">Номер</a>
+                        {% endif %}
+                        {% if not p.image_path and not p.plate_image_path %}—{% endif %}
+                    </td>
+                    <td>{{ p.created_at }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% if total_pages > 1 %}
+    <div class="pagination">
+        {% if page > 1 %}
+            <a href="{{ url_for('journal', page=page-1, plate=plate, date_from=date_from, date_to=date_to, status=status_filter) }}"
+               class="btn btn-sm">← Назад</a>
+        {% endif %}
+        <span class="page-info">Страница {{ page }} из {{ total_pages }}</span>
+        {% if page < total_pages %}
+            <a href="{{ url_for('journal', page=page+1, plate=plate, date_from=date_from, date_to=date_to, status=status_filter) }}"
+               class="btn btn-sm">Вперёд →</a>
+        {% endif %}
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

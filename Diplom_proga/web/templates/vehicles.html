@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Транспортные средства{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Транспортные средства</h1>
+    <a href="{{ url_for('vehicle_add') }}" class="btn btn-primary">+ Добавить ТС</a>
+</div>
+
+<div class="card">
+    <div class="table-scroll">
+        <table>
+            <thead>
+                <tr>
+                    <th>Номер</th>
+                    <th>Описание</th>
+                    <th>Доступ</th>
+                    <th>Действует с</th>
+                    <th>Действует до</th>
+                    <th>Действия</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for v in vehicles %}
+                <tr>
+                    <td class="plate-text">{{ v.plate }}</td>
+                    <td>{{ v.description or '—' }}</td>
+                    <td>
+                        {% if v.access_allowed %}
+                            <span class="badge badge-success">Разрешён</span>
+                        {% else %}
+                            <span class="badge badge-danger">Заблокирован</span>
+                        {% endif %}
+                    </td>
+                    <td>{{ v.valid_from or 'Бессрочно' }}</td>
+                    <td>{{ v.valid_until or 'Бессрочно' }}</td>
+                    <td class="actions">
+                        <a href="{{ url_for('vehicle_edit', plate=v.plate) }}" class="btn btn-sm">Изменить</a>
+                        {% if v.access_allowed %}
+                            <form method="POST" action="{{ url_for('vehicle_block', plate=v.plate) }}" class="inline">
+                                <button class="btn btn-sm btn-warning">Заблокировать</button>
+                            </form>
+                        {% else %}
+                            <form method="POST" action="{{ url_for('vehicle_unblock', plate=v.plate) }}" class="inline">
+                                <button class="btn btn-sm btn-success">Разблокировать</button>
+                            </form>
+                        {% endif %}
+                        <form method="POST" action="{{ url_for('vehicle_delete', plate=v.plate) }}" class="inline"
+                              onsubmit="return confirm('Удалить ТС {{ v.plate }}?')">
+                            <button class="btn btn-sm btn-danger">Удалить</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

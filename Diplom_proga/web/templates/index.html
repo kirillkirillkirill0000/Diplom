@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+{% block title %}Главная — Контроль проезда ТС{% endblock %}
+
+{% block content %}
+<h1>Панель управления</h1>
+
+<div class="grid-2">
+    <div class="card">
+        <h2>Видеопоток</h2>
+        <div class="video-container">
+            <img src="{{ url_for('video_feed') }}" alt="Видеопоток" class="video-stream" id="videoFeed">
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Последнее распознанное ТС</h2>
+        <div id="latestResult" class="result-box">
+            <p class="result-plate">—</p>
+            <p class="result-status">Ожидание...</p>
+            <p class="result-reason"></p>
+            <div class="result-metrics">
+                <span id="metricConf">Confidence: —</span>
+                <span id="metricScore">Score: —</span>
+                <span id="metricDir">Направление: —</span>
+            </div>
+            <p class="result-pipeline" id="pipelineState">Состояние: IDLE</p>
+        </div>
+    </div>
+</div>
+
+<div class="grid-2">
+    <div class="card">
+        <h2>Разрешённые ТС ({{ vehicles|length }})</h2>
+        <div class="table-scroll">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Номер</th>
+                        <th>Описание</th>
+                        <th>Статус</th>
+                        <th>Действует до</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for v in vehicles[:5] %}
+                    <tr>
+                        <td class="plate-text">{{ v.plate }}</td>
+                        <td>{{ v.description or '—' }}</td>
+                        <td>
+                            {% if v.access_allowed %}
+                                <span class="badge badge-success">Разрешён</span>
+                            {% else %}
+                                <span class="badge badge-danger">Заблокирован</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ v.valid_until or 'Бессрочно' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <a href="{{ url_for('vehicles_list') }}" class="btn-link">Все ТС →</a>
+    </div>
+
+    <div class="card">
+        <h2>Последние проезды</h2>
+        <div class="table-scroll">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Номер</th>
+                        <th>Статус</th>
+                        <th>Причина</th>
+                        <th>Время</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for p in passages %}
+                    <tr>
+                        <td class="plate-text">{{ p.plate }}</td>
+                        <td>
+                            {% if p.access_status == 'ALLOWED' %}
+                                <span class="badge badge-success">Допущен</span>
+                            {% elif p.access_status == 'RECOGNITION_UNCERTAIN' %}
+                                <span class="badge badge-warning">Не распознан</span>
+                            {% else %}
+                                <span class="badge badge-danger">Запрещён</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ p.access_reason or '—' }}</td>
+                        <td>{{ p.created_at }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <a href="{{ url_for('journal') }}" class="btn-link">Весь журнал →</a>
+    </div>
+</div>
+
+<script>
+function updateResult() {
+    fetch('/latest_result')
+        .then(r => r.json())
+        .then(data => {
+            const el = document.getElementById('latestResult');
+            const stateEl = document.getElementById('pipelineState');
+            if (stateEl) {
+                let st = data.system_status || 'IDLE';
+                if (data.candidate_plate) {
+                    st += ` | Кандидат: ${data.candidate_plate} (набл.: ${data.observations || 0})`;
+                }
+                stateEl.textContent = 'Состояние: ' + st;
+            }
+            if (data.plate && data.plate !== '-') {
+                el.querySelector('.result-plate').textContent = data.display_plate || data.plate;
+                const allowed = data.access_status === 'ALLOWED';
+                const statusEl = el.querySelector('.result-status');
+                statusEl.textContent = allowed ? 'ДОСТУП РАЗРЕШЁН' : 'ДОСТУП ЗАПРЕЩЁН';
+                statusEl.className = 'result-status ' + (allowed ? 'text-success' : 'text-danger');
+                el.querySelector('.result-reason').textContent = data.access_reason || '';
+                document.getElementById('metricConf').textContent =
+                    'Confidence: ' + (data.confidence !== null && data.confidence !== undefined ? data.confidence + '%' : '—');
+                document.getElementById('metricScore').textContent =
+                    'Score: ' + (data.score !== null && data.score !== undefined ? data.score : '—');
+                document.getElementById('metricDir').textContent =
+                    'Направление: ' + (data.direction || 'UNKNOWN');
+            }
+        })
+        .catch(() => {});
+}
+setInterval(updateResult, 1500);
+updateResult();
+</script>
+{% endblock %}
