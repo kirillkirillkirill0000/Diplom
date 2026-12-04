@@ -13,7 +13,16 @@
 </div>
 
 <div class="card">
-    <form method="GET" class="filter-form">
+    <div class="quick-filters">
+        <span class="sub-note">Быстрые фильтры:</span>
+        <button type="button" class="btn btn-sm" onclick="filterToday()">Сегодня</button>
+        <a href="{{ url_for('journal', status='ALLOWED') }}" class="btn btn-sm">Допущенные</a>
+        <a href="{{ url_for('journal', status='DENIED') }}" class="btn btn-sm">Запрещённые</a>
+        <a href="{{ url_for('journal', status='RECOGNITION_UNCERTAIN') }}" class="btn btn-sm">Не распознанные</a>
+        <a href="{{ url_for('journal', only_edited='1') }}" class="btn btn-sm">Правленные вручную</a>
+    </div>
+
+    <form method="GET" class="filter-form" id="journalFilterForm">
         <div class="filter-row">
             <div class="form-group">
                 <label for="plate">Номер ТС</label>
@@ -49,7 +58,7 @@
             <div class="form-group">
                 <label>
                     <input type="checkbox" name="only_edited" value="1" {% if only_edited %}checked{% endif %}>
-                    Только правленные вручную
+                    Только правленные
                 </label>
             </div>
             <div class="form-group filter-buttons">
@@ -67,12 +76,13 @@
                 <tr>
                     <th>ID</th>
                     <th>Номер</th>
+                    <th>Мини-фото</th>
                     <th>Статус</th>
                     <th>Причина</th>
-                    <th>Confidence</th>
+                    <th>Conf.</th>
                     <th>Score</th>
                     <th>Напр.</th>
-                    <th>Фото</th>
+                    <th>Снимки</th>
                     <th>Время</th>
                     <th>Действия</th>
                 </tr>
@@ -88,6 +98,15 @@
                         {% endif %}
                         {% if p.is_edited %}
                             <div><span class="badge badge-warning">Изменено (было: {{ p.original_plate }})</span></div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if p.plate_image_path %}
+                            <img src="{{ url_for('passage_plate_photo', passage_id=p.id) }}"
+                                 alt="{{ p.plate }}" class="table-plate-thumb"
+                                 onclick="openPhoto('{{ url_for('passage_plate_photo', passage_id=p.id) }}', 'Область номера #{{ p.id }} ({{ p.plate }})')">
+                        {% else %}
+                            —
                         {% endif %}
                     </td>
                     <td>
@@ -112,10 +131,6 @@
                             <button type="button" class="btn btn-sm"
                                     onclick="openPhoto('{{ url_for('passage_photo', passage_id=p.id) }}', 'Кадр проезда #{{ p.id }} ({{ p.plate }})')">Кадр</button>
                         {% endif %}
-                        {% if p.plate_image_path %}
-                            <button type="button" class="btn btn-sm"
-                                    onclick="openPhoto('{{ url_for('passage_plate_photo', passage_id=p.id) }}', 'Область номера #{{ p.id }} ({{ p.plate }})')">Номер</button>
-                        {% endif %}
                         {% if not p.image_path and not p.plate_image_path %}—{% endif %}
                     </td>
                     <td>{{ p.created_at }}</td>
@@ -124,6 +139,9 @@
                     </td>
                 </tr>
                 {% endfor %}
+                {% if not passages %}
+                <tr><td colspan="11" class="sub-note">По заданным фильтрам событий не найдено.</td></tr>
+                {% endif %}
             </tbody>
         </table>
     </div>
@@ -147,7 +165,7 @@
     <div class="modal-content" onclick="event.stopPropagation()">
         <div class="modal-header">
             <strong id="photoModalTitle">Просмотр фото</strong>
-            <button type="button" class="btn btn-sm" onclick="closePhoto()">Закрыть</button>
+            <button type="button" class="btn btn-sm" onclick="closePhoto()">Закрыть (Esc)</button>
         </div>
         <img id="photoModalImg" src="" alt="Фото события" class="modal-img">
     </div>
@@ -161,6 +179,15 @@ function openPhoto(url, title) {
 }
 function closePhoto() {
     document.getElementById('photoModal').style.display = 'none';
+}
+document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closePhoto();
+});
+function filterToday() {
+    const today = new Date().toISOString().slice(0, 10);
+    document.getElementById('date_from').value = today;
+    document.getElementById('date_to').value = today;
+    document.getElementById('journalFilterForm').submit();
 }
 </script>
 {% endblock %}

@@ -19,6 +19,7 @@ from flask import Flask, render_template, request, redirect, url_for, Response, 
 import cv2
 import config
 from access.access_controller import AccessController
+from access.gate_controller import GateController
 from database.database import Database
 from experiments import ExperimentComparator
 from filtering.normalizer import PlateNormalizer
@@ -31,6 +32,14 @@ app.secret_key = "local-vehicle-access-system-secret"
 db = Database()
 normalizer = PlateNormalizer()
 validator = PlateValidator()
+_fallback_gate = GateController()
+
+
+def _get_gate() -> GateController:
+    system = getattr(app, "_system", None)
+    if system and getattr(system, "gate", None):
+        return system.gate
+    return _fallback_gate
 
 
 def _normalize_search_plate(text: str) -> str:
@@ -69,10 +78,12 @@ def generate_video_stream(system):
 
 @app.route("/")
 def index():
-    """Главная страница."""
+    """Главная страница КПП."""
     vehicles = db.get_all_vehicles()
-    recent_passages = db.get_passages(limit=10)
+    recent_passages = db.get_passages(limit=8)
     stats = db.get_today_stats()
+    active_parking = db.get_active_parking_sessions(limit=15)
+    closed_parking = db.get_closed_parking_sessions(limit=5)
     system = getattr(app, "_system", None)
     debug_enabled = bool(system.debug.enabled) if system else config.DEBUG_MODE
     return render_template(
@@ -80,8 +91,12 @@ def index():
         vehicles=vehicles,
         passages=recent_passages,
         stats=stats,
+        active_parking=active_parking,
+        closed_parking=closed_parking,
+        gate=_get_gate().get_state(),
         debug_enabled=debug_enabled,
         plate_type_labels=config.PLATE_TYPE_LABELS,
+        parking_enabled=getattr(config, "PARKING_MODE_ENABLED", True),
     )
 
 
@@ -110,9 +125,121 @@ def toggle_debug():
     return jsonify({"enabled": False, "error": "Система видеоконтроля не запущена"})
 
 
+@app.route("/api/gate/open", methods=["POST"])
+def gate_manual_open():
+    """Ручное открытие шлагбаума оператором с фиксацией в журнале и аудите."""
+    data = request.get_json(silent=True) or request.form
+    reason = (data.get("reason") or "Открыт оператором вручную").strip()
+    plate = normalizer.full_normalize(data.get("plate") or "") or "РУЧНОЙ"
+    gate_state = _get_gate().manual_open(plate=plate, reason=reason)
+    db.add_passage(
+        plate=plate,
+        access_status="ALLOWED",
+        access_reason=f"Ручной пропуск оператором: {reason}",
+        confidence=100.0,
+        score=100.0,
+        direction="IN",
+    )
+    _audit("gate", plate, "MANUAL_OPEN", "gate_status", "CLOSED", "OPEN_MANUAL", reason)
+    return jsonify({"ok": True, "gate": gate_state})
+
+
+@app.route("/api/gate/close", methods=["POST"])
+def gate_manual_close():
+    """Принудительное закрытие шлагбаума оператором."""
+    gate_state = _get_gate().manual_close()
+    _audit("gate", "barrier", "MANUAL_CLOSE", "gate_status", "OPEN", "CLOSED", "Закрыт оператором")
+    return jsonify({"ok": True, "gate": gate_state})
+
+
+@app.route("/api/quick_allow", methods=["POST"])
+def quick_allow_plate():
+    """Быстрое добавление распознанного номера в базу разрешённых ТС и открытие шлагбаума."""
+    data = request.get_json(silent=True) or request.form
+    raw_plate = (data.get("plate") or "").strip()
+    plate = normalizer.full_normalize(raw_plate)
+    validation = validator.validate(plate)
+    if not validation.is_valid:
+        return jsonify({"ok": False, "error": f"Некорректный номер: {raw_plate}"}), 400
+
+    desc = (data.get("description") or "Быстрый пропуск через панель КПП").strip()
+    added = db.add_vehicle(plate, desc, access_allowed=1)
+    if not added:
+        db.unblock_vehicle(plate)
+
+    gate_state = _get_gate().trigger_auto_open(plate, "Быстрое разрешение оператором")
+    pid = db.add_passage_with_id(
+        plate=plate,
+        access_status="ALLOWED",
+        access_reason="Добавлено и пропущено оператором КПП",
+        confidence=100.0,
+        score=100.0,
+        direction="IN",
+        plate_type=validation.plate_type or "",
+    )
+    if getattr(config, "PARKING_MODE_ENABLED", True):
+        db.record_parking_movement(plate, direction="IN", passage_id=pid)
+
+    _audit("vehicle", plate, "QUICK_ALLOW", "access_allowed", "0", "1", desc)
+    return jsonify({"ok": True, "plate": plate, "gate": gate_state})
+
+
+@app.route("/parking/checkout/<int:session_id>", methods=["POST"])
+def parking_checkout(session_id):
+    """Отметка выезда автомобиля с территории с расчётом времени и тарифа."""
+    res = db.close_parking_session_manual(session_id)
+    if res:
+        _audit("parking", res["plate"], "CHECKOUT", "status", "ACTIVE", "CLOSED",
+               f"Выезд: {res['duration_minutes']} мин, к оплате: {res['fee_amount']} BYN")
+        flash(
+            f"ТС {res['plate']}: время на территории {res['duration_minutes']} мин, "
+            f"начислено {res['fee_amount']} BYN",
+            "success",
+        )
+    else:
+        flash("Активная сессия не найдена", "error")
+    return redirect(url_for("index"))
+
+
+@app.route("/api/dashboard_state")
+def dashboard_state():
+    """Единый быстрый JSON-снимок состояния КПП для автообновления главной панели."""
+    system = getattr(app, "_system", None)
+    stats = db.get_today_stats()
+    gate = _get_gate().get_state()
+    recent = db.get_passages(limit=8)
+    active_parking = db.get_active_parking_sessions(limit=15)
+
+    state = (system.system_state or {}) if system else {}
+    latest = dict(system.latest_result) if (system and system.latest_result) else {
+        "plate": "-",
+        "display_plate": "—",
+        "plate_type_label": "",
+        "access_status": None,
+        "access_reason": "Ожидание транспортного средства..." if system else "Система видеоконтроля не запущена",
+        "confidence": None,
+        "score": None,
+        "direction": None,
+        "passage_id": None,
+        "has_plate_photo": False,
+    }
+
+    return jsonify({
+        "latest": latest,
+        "system_status": state.get("status", "IDLE" if system else "OFFLINE"),
+        "lighting": state.get("lighting", "NORMAL"),
+        "candidate_plate": state.get("candidate_plate"),
+        "observations": state.get("observations", 0),
+        "gate": gate,
+        "today_stats": stats,
+        "recent_passages": recent,
+        "active_parking": active_parking,
+    })
+
+
 @app.route("/latest_result")
 def latest_result():
-    """Последний результат распознавания и текущее состояние конвейера (JSON)."""
+    """Совместимый JSON-эндпоинт последнего результата распознавания."""
     system = getattr(app, "_system", None)
     stats = db.get_today_stats()
     if system:
@@ -124,6 +251,7 @@ def latest_result():
             payload["candidate_plate"] = state.get("candidate_plate")
             payload["observations"] = state.get("observations", 0)
             payload["today_stats"] = stats
+            payload["gate"] = _get_gate().get_state()
             return jsonify(payload)
         return jsonify({
             "plate": "-",
@@ -139,6 +267,7 @@ def latest_result():
             "candidate_plate": state.get("candidate_plate"),
             "observations": state.get("observations", 0),
             "today_stats": stats,
+            "gate": _get_gate().get_state(),
         })
     return jsonify({
         "plate": "-",
@@ -152,6 +281,7 @@ def latest_result():
         "system_status": "OFFLINE",
         "lighting": "NORMAL",
         "today_stats": stats,
+        "gate": _get_gate().get_state(),
     })
 
 
@@ -550,22 +680,34 @@ def settings_view():
             min_score = max(0.0, min(100.0, float(request.form.get("min_score", config.MIN_SCORE))))
             cooldown = max(1.0, float(request.form.get("duplicate_cooldown_sec", config.DUPLICATE_COOLDOWN_SEC)))
             direction_enabled = request.form.get("direction_enabled") == "1"
+            parking_enabled = request.form.get("parking_mode_enabled") == "1"
+            free_min = max(0, int(request.form.get("parking_free_minutes", config.PARKING_FREE_MINUTES)))
+            hourly_rate = max(0.0, float(request.form.get("parking_hourly_rate_byn", config.PARKING_HOURLY_RATE_BYN)))
+            gate_close_sec = max(1.0, float(request.form.get("gate_auto_close_sec", config.GATE_AUTO_CLOSE_SEC)))
 
             old_summary = (
                 f"count={config.MIN_CONFIRMATION_COUNT}, score={config.MIN_SCORE}, "
-                f"cooldown={config.DUPLICATE_COOLDOWN_SEC}, dir={config.DIRECTION_ENABLED}"
+                f"cooldown={config.DUPLICATE_COOLDOWN_SEC}, dir={config.DIRECTION_ENABLED}, "
+                f"parking={config.PARKING_MODE_ENABLED}, rate={config.PARKING_HOURLY_RATE_BYN}"
             )
             config.MIN_CONFIRMATION_COUNT = min_count
             config.MIN_SCORE = min_score
             config.DUPLICATE_COOLDOWN_SEC = cooldown
             config.DIRECTION_ENABLED = direction_enabled
+            config.PARKING_MODE_ENABLED = parking_enabled
+            config.PARKING_FREE_MINUTES = free_min
+            config.PARKING_HOURLY_RATE_BYN = hourly_rate
+            config.GATE_AUTO_CLOSE_SEC = gate_close_sec
 
             if system:
                 system.stabilizer.min_count = min_count
                 system.stabilizer.min_score = min_score
+                system.gate.auto_close_sec = gate_close_sec
+            _fallback_gate.auto_close_sec = gate_close_sec
 
             new_summary = (
-                f"count={min_count}, score={min_score}, cooldown={cooldown}, dir={direction_enabled}"
+                f"count={min_count}, score={min_score}, cooldown={cooldown}, "
+                f"dir={direction_enabled}, parking={parking_enabled}, rate={hourly_rate}"
             )
             _audit("system", "settings", "UPDATE_SETTINGS", "parameters",
                    old_summary, new_summary, "Изменение параметров алгоритма через веб-интерфейс")

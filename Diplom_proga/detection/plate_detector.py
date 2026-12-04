@@ -48,29 +48,50 @@ class PlateDetector:
         """
         Обнаруживает номерные знаки на кадре (включая электромобили с зелёным шрифтом,
         жёлтые номера такси и двухстрочные номера грузовиков/автобусов/прицепов).
-        Возвращает список (x, y, w, h), отсортированных по релевантности.
+        Возвращает список (x, y, w, h) в координатах исходного кадра.
         """
         if frame is None or frame.size == 0:
             return []
 
-        h_frame, w_frame = frame.shape[:2]
-        if len(frame.shape) == 3:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        orig_h, orig_w = frame.shape[:2]
+        # На HD/FullHD кадрах выполняем быстрый поиск на масштабе 0.5x (в 4 раза быстрее),
+        # а вырезание номера в extract_plate_region всегда идёт из исходного HD-кадра.
+        scale = 1.0
+        work = frame
+        if orig_w >= 960:
+            scale = 0.5
+            work = cv2.resize(frame, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_AREA)
+
+        h_frame, w_frame = work.shape[:2]
+        if len(work.shape) == 3:
+            gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
             # min(B, G, R) усиливает зелёный (электромобили) и красный шрифт на белом фоне,
             # а обычный gray отлично сохраняет контраст жёлтых номеров такси
-            min_chan = np.min(frame, axis=2)
+            min_chan = np.min(work, axis=2)
         else:
-            gray = frame
-            min_chan = frame
+            gray = work
+            min_chan = work
 
         raw_candidates: list[tuple[int, int, int, int]] = []
         raw_candidates.extend(self._detect_blackhat_sobel(gray, w_frame))
-        if len(frame.shape) == 3:
+        if len(work.shape) == 3:
             raw_candidates.extend(self._detect_blackhat_sobel(min_chan, w_frame))
         raw_candidates.extend(self._detect_contours(gray))
         raw_candidates.extend(self._detect_white_regions(gray))
 
-        return self._filter_rank_nms(raw_candidates, gray, min_chan, w_frame, h_frame)[:3]
+        boxes = self._filter_rank_nms(raw_candidates, gray, min_chan, w_frame, h_frame)[:3]
+        if scale != 1.0:
+            inv = 1.0 / scale
+            scaled_boxes = []
+            for x, y, w, h in boxes:
+                sx = max(0, int(x * inv))
+                sy = max(0, int(y * inv))
+                sw = min(orig_w - sx, int(w * inv))
+                sh = min(orig_h - sy, int(h * inv))
+                if sw > 0 and sh > 0:
+                    scaled_boxes.append((sx, sy, sw, sh))
+            return scaled_boxes
+        return boxes
 
     def _detect_blackhat_sobel(self, gray: np.ndarray, w_frame: int) -> list[tuple[int, int, int, int]]:
         """Метод 1: Blackhat + Sobel-X для выделения текстуры символов номера."""
@@ -128,8 +149,8 @@ class PlateDetector:
 
     def _effective_limits(self, w_frame: int, h_frame: int) -> tuple[int, int, int, int]:
         """Адаптирует минимальные размеры под разрешение входного кадра."""
-        eff_min_w = min(self.min_width, max(45, int(w_frame * 0.08)))
-        eff_min_h = min(self.min_height, max(13, int(h_frame * 0.03)))
+        eff_min_w = min(self.min_width, max(35, int(w_frame * 0.055)))
+        eff_min_h = min(self.min_height, max(11, int(h_frame * 0.025)))
         eff_max_w = max(self.max_width, int(w_frame * 0.90))
         eff_max_h = max(self.max_height, int(h_frame * 0.45))
         return eff_min_w, eff_max_w, eff_min_h, eff_max_h

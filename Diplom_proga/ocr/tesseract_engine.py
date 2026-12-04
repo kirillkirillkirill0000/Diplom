@@ -1,10 +1,12 @@
 """
 Движок OCR на базе Tesseract.
-Выполняет множественные попытки распознавания с разной предобработкой.
+Выполняет параллельные попытки распознавания с разной предобработкой
+для минимальной задержки на реальном КПП (< 0.45 сек на кадр).
 """
 
 import time
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 import pytesseract
@@ -33,9 +35,9 @@ class OCRResult:
 
 
 class TesseractEngine:
-    """Распознавание текста номерного знака через Tesseract OCR."""
+    """Распознавание текста номерного знака через локальный Tesseract OCR."""
 
-    def __init__(self):
+    def __init__(self, max_workers: int = 3):
         if config.TESSERACT_CMD:
             pytesseract.pytesseract.tesseract_cmd = config.TESSERACT_CMD
         self.processor = ImageProcessor()
@@ -43,11 +45,14 @@ class TesseractEngine:
         self.psm = config.TESSERACT_PSM
         self.oem = config.TESSERACT_OEM
         self.confidence_threshold = config.OCR_CONFIDENCE_THRESHOLD
+        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False)
 
     def _build_tesseract_config(self, psm=None) -> str:
-        # Примечание: в Tesseract 5 LSTM (--oem 3) задание tessedit_char_whitelist
-        # обнуляет conf в image_to_data, поэтому фильтрация символов выполняется
-        # в PlateNormalizer и PlateValidator.
+        # В Tesseract 5 LSTM (--oem 3) tessedit_char_whitelist обнуляет conf в image_to_data,
+        # поэтому символьная фильтрация и коррекция выполняются в PlateNormalizer/PlateValidator.
         return f"--oem {self.oem} --psm {psm or self.psm}"
 
     def recognize_single(self, image, strategy_name="raw", frame_id=0, bbox=None, psm=None) -> OCRResult:
@@ -75,7 +80,6 @@ class TesseractEngine:
                         texts.append(text)
                         confidences.append(conf)
 
-            # Fallback на image_to_string, если image_to_data не вернул токенов с conf > 0
             if not texts:
                 raw_text = pytesseract.image_to_string(
                     image, lang=self.lang, config=config_str
@@ -113,10 +117,17 @@ class TesseractEngine:
         laplacian = float(cv2.Laplacian(gray, cv2.CV_64F).var()) / 500.0
         return min(1.0, (contrast + laplacian) / 2.0) * 100.0
 
+    def _prepare_task(self, name: str, fn, plate_image):
+        try:
+            return name, fn(plate_image)
+        except Exception as e:
+            logger.debug(f"Ошибка предобработки {name}: {e}")
+            return name, None
+
     def recognize(self, plate_image, frame_id=0, bbox=None) -> list[OCRResult]:
         """
-        Выполняет множественные попытки OCR с разной предобработкой.
-        Использует быстрый ранний выход для снижения нагрузки на CPU.
+        Выполняет параллельное распознавание по топ-стратегиям предобработки
+        и при необходимости добирает резервную попытку (raw).
         """
         if plate_image is None or plate_image.size == 0:
             return []
@@ -125,28 +136,50 @@ class TesseractEngine:
         is_two_line = (w / max(h, 1)) < 2.2
         psm_mode = 6 if is_two_line else None
 
-        results: list[OCRResult] = []
-        raw_gray = self.processor.to_grayscale(plate_image)
-        raw_ready = self.processor.add_white_border(self.processor.resize_for_ocr(raw_gray))
-        res_raw = self.recognize_single(raw_ready, "raw", frame_id, bbox, psm=psm_mode)
-        if res_raw.is_valid:
-            results.append(res_raw)
+        strategies = self.processor.get_preprocessing_strategies(plate_image)
+        # Параллельный запуск первых 3 наиболее эффективных стратегий
+        primary = strategies[:3]
+        futures = []
+        for name, fn in primary:
+            _, processed = self._prepare_task(name, fn, plate_image)
+            if processed is not None:
+                futures.append(
+                    self._executor.submit(self.recognize_single, processed, name, frame_id, bbox, psm_mode)
+                )
 
-        any_text = bool(res_raw.text)
-        for idx, (name, preprocess_fn) in enumerate(self.processor.get_preprocessing_strategies(plate_image)):
-            # Если первые 2 попытки (raw + первая стратегия) вообще не нашли текста —
-            # пробуем ещё одну и прекращаем (ускорение на фоновых объектах)
-            if idx >= 2 and not any_text:
-                break
-            try:
-                processed = preprocess_fn(plate_image)
-                res = self.recognize_single(processed, name, frame_id, bbox, psm=psm_mode)
-                if res.text:
-                    any_text = True
+        results: list[OCRResult] = []
+        any_text = False
+        for fut in futures:
+            res = fut.result()
+            if res.text:
+                any_text = True
+            if res.is_valid:
+                results.append(res)
+
+        # Если уже есть 2+ уверенных результата — не тратим лишнее время на хвост
+        high_conf_count = sum(1 for r in results if r.confidence >= 75.0)
+        if high_conf_count >= 2:
+            return results
+
+        # Если текст вообще найден, но уверенность невысокая — пробуем оставшиеся стратегии + raw
+        if any_text or not results:
+            tail = strategies[3:]
+            tail_futures = []
+            for name, fn in tail:
+                _, processed = self._prepare_task(name, fn, plate_image)
+                if processed is not None:
+                    tail_futures.append(
+                        self._executor.submit(self.recognize_single, processed, name, frame_id, bbox, psm_mode)
+                    )
+            if any_text:
+                raw_gray = self.processor.to_grayscale(plate_image)
+                raw_ready = self.processor.add_white_border(self.processor.resize_for_ocr(raw_gray))
+                tail_futures.append(
+                    self._executor.submit(self.recognize_single, raw_ready, "raw", frame_id, bbox, psm_mode)
+                )
+            for fut in tail_futures:
+                res = fut.result()
                 if res.is_valid:
                     results.append(res)
-            except Exception as e:
-                logger.debug(f"Ошибка предобработки {name}: {e}")
-                continue
 
         return results

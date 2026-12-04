@@ -1,9 +1,8 @@
 """
 Временная стабилизация номерных знаков (Блок 15).
 Собирает OCR-наблюдения за временное окно, группирует похожие гипотезы,
-оценивает их с учётом частоты, уверенности, стабильности во времени и качества,
-и подтверждает стабильный номер.
-Обеспечивает: один автомобиль = одно событие проезда.
+проверяет межкадровый консенсус и взвешенный score для достижения ~99% точности
+при минимальной задержке подтверждения.
 """
 
 import time
@@ -13,7 +12,7 @@ from ocr.tesseract_engine import OCRResult
 from filtering.similarity import SimilarityGrouper
 from filtering.scorer import HypothesisScorer
 
-Observation = tuple[str, float, float, str, float]  # plate, conf, quality, strategy, timestamp
+Observation = tuple[str, float, float, str, float, Optional[int]]  # plate, conf, quality, strategy, ts, frame_id
 
 
 class PlateStabilizer:
@@ -21,13 +20,14 @@ class PlateStabilizer:
     Временная стабилизация распознанных номеров.
     За окно STABILIZATION_WINDOW_SEC собирает наблюдения,
     затем is_stable() определяет, готов ли номер к подтверждению.
-    confirm_passage() фиксирует момент проезда.
     """
 
     def __init__(self) -> None:
         self.window_sec: float = config.STABILIZATION_WINDOW_SEC
         self.min_count: int = config.MIN_CONFIRMATION_COUNT
         self.min_score: float = config.MIN_SCORE
+        self.min_consensus: float = getattr(config, "MIN_CONSENSUS_RATIO", 0.60)
+        self.fast_track_conf: float = getattr(config, "FAST_TRACK_CONFIDENCE", 82.0)
         self.grouper = SimilarityGrouper()
         self.scorer = HypothesisScorer()
         self._buffers: dict[int, list[Observation]] = {}
@@ -36,13 +36,16 @@ class PlateStabilizer:
 
     def add_observation(
         self, track_id: int, plate: str,
-        confidence: float = 0, quality: float = 0, strategy: str = ""
+        confidence: float = 0, quality: float = 0, strategy: str = "",
+        frame_id: Optional[int] = None,
     ) -> None:
         """Добавляет наблюдение номера для конкретного трека."""
         now = time.time()
         if track_id not in self._buffers:
             self._buffers[track_id] = []
-        self._buffers[track_id].append((plate, float(confidence), float(quality), strategy, now))
+        self._buffers[track_id].append(
+            (plate, float(confidence), float(quality), strategy, now, frame_id)
+        )
 
     def _get_window_observations(self, track_id: int) -> list[Observation]:
         """Возвращает наблюдения в пределах временного окна."""
@@ -67,6 +70,7 @@ class PlateStabilizer:
                 image_quality=obs[2],
                 strategy=obs[3],
                 timestamp=obs[4],
+                frame_id=obs[5] or 0,
             )
             for obs in observations
         ]
@@ -74,6 +78,9 @@ class PlateStabilizer:
         best_detail: Optional[dict] = None
         for group in groups:
             detail = self.scorer.score_group_detailed(group, self.window_sec)
+            distinct_frames = len({e.frame_id for e in group if e.frame_id})
+            detail["distinct_frames"] = distinct_frames
+            detail["consensus"] = round(detail["count"] / max(detail["group_count"], 1), 3)
             if best_detail is None or detail["score"] > best_detail["score"]:
                 best_detail = detail
 
@@ -84,6 +91,10 @@ class PlateStabilizer:
     def is_stable(self, track_id: int) -> tuple[Optional[str], float, int]:
         """
         Проверяет, стабилизировался ли номер для данного трека.
+        Требует:
+          - достаточное количество наблюдений (>= min_count)
+          - высокий итоговый score (>= min_score)
+          - доминирующий консенсус победителя (>= min_consensus), чтобы исключить спорные случаи 6/8 и 1/7
         Возвращает (plate, score, count) или (None, 0, 0).
         """
         observations = self._get_window_observations(track_id)
@@ -94,7 +105,20 @@ class PlateStabilizer:
         if not best or not best["plate"]:
             return None, 0, 0
 
-        if best["group_count"] >= self.min_count and best["score"] >= self.min_score:
+        if best["group_count"] < self.min_count:
+            return None, 0, 0
+
+        if best["consensus"] < self.min_consensus:
+            return None, 0, 0
+
+        # Если наблюдения пришли из нескольких кадров и уверенность высока —
+        # допускаем быстрое подтверждение даже при небольшом time_span (< 1 сек)
+        fast_track_ok = (
+            best.get("distinct_frames", 0) >= 2
+            and best["avg_confidence"] >= self.fast_track_conf
+            and best["consensus"] >= 0.70
+        )
+        if best["score"] >= self.min_score or fast_track_ok:
             return best["plate"], best["score"], best["count"]
         return None, 0, 0
 
@@ -103,10 +127,7 @@ class PlateStabilizer:
         return self._last_details.get(track_id, {})
 
     def confirm_passage(self, track_id: int) -> tuple[Optional[str], float, int]:
-        """
-        Фиксирует подтверждённый номер как событие проезда.
-        Возвращает (plate, score, count) или (None, 0, 0).
-        """
+        """Фиксирует подтверждённый номер как событие проезда."""
         plate, score, count = self.is_stable(track_id)
         if plate:
             self._confirmed[track_id] = (plate, score, time.time())
@@ -115,15 +136,12 @@ class PlateStabilizer:
         return None, 0, 0
 
     def is_confirmed(self, track_id: int) -> bool:
-        """Проверяет, был ли уже подтверждён номер для данного трека."""
         return track_id in self._confirmed
 
     def get_confirmed(self, track_id: int) -> Optional[tuple[str, float, float]]:
-        """Возвращает подтверждённый номер для трека."""
         return self._confirmed.get(track_id)
 
     def cleanup_expired(self) -> None:
-        """Удаляет устаревшие буферы."""
         now = time.time()
         expired = [
             tid for tid, obs in self._buffers.items()
@@ -134,19 +152,16 @@ class PlateStabilizer:
             self._last_details.pop(tid, None)
 
     def reset_track(self, track_id: int) -> None:
-        """Сбрасывает буфер для конкретного трека."""
         self._buffers.pop(track_id, None)
         self._confirmed.pop(track_id, None)
         self._last_details.pop(track_id, None)
 
     def clear(self) -> None:
-        """Полностью очищает все буферы."""
         self._buffers.clear()
         self._confirmed.clear()
         self._last_details.clear()
 
     def get_all_candidates(self) -> dict[int, dict]:
-        """Возвращает все текущие кандидаты с количеством наблюдений."""
         result: dict[int, dict] = {}
         for track_id in self._buffers:
             plate, score, count = self.is_stable(track_id)

@@ -18,6 +18,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from access.access_controller import AccessController
+from access.gate_controller import GateController
 from database.database import Database
 from detection.plate_detector import PlateDetector
 from filtering.normalizer import PlateNormalizer
@@ -327,6 +328,78 @@ class TestWebRoutesAndAuditUI(unittest.TestCase):
         resp_settings = self.client.get("/settings")
         self.assertEqual(resp_settings.status_code, 200)
         self.assertIn("Метод 3", resp_settings.data.decode("utf-8"))
+
+    def test_gate_and_quick_allow_and_dashboard_state(self):
+        resp_open = self.client.post("/api/gate/open", json={"plate": "1234AB7", "reason": "Скорая"})
+        self.assertEqual(resp_open.status_code, 200)
+        self.assertTrue(resp_open.get_json()["gate"]["is_open"])
+
+        resp_close = self.client.post("/api/gate/close")
+        self.assertEqual(resp_close.status_code, 200)
+        self.assertFalse(resp_close.get_json()["gate"]["is_open"])
+
+        resp_allow = self.client.post("/api/quick_allow", json={"plate": "E123AB7"})
+        self.assertEqual(resp_allow.status_code, 200)
+        self.assertTrue(resp_allow.get_json()["ok"])
+        self.assertIsNotNone(self.test_db.get_vehicle("Е123АВ7"))
+
+        dash = self.client.get("/api/dashboard_state")
+        self.assertEqual(dash.status_code, 200)
+        data = dash.get_json()
+        self.assertIn("gate", data)
+        self.assertIn("active_parking", data)
+        self.assertGreaterEqual(len(data["active_parking"]), 1)
+
+
+class TestGateAndParkingAndConsensus(unittest.TestCase):
+    """Тесты шлагбаума, учёта парковочных сессий и анти-ничьей стабилизатора."""
+
+    def test_gate_auto_close(self):
+        gate = GateController(auto_close_sec=0.1)
+        s1 = gate.trigger_auto_open("1234АВ7", "OK")
+        self.assertTrue(s1["is_open"])
+        time.sleep(0.15)
+        s2 = gate.get_state()
+        self.assertFalse(s2["is_open"])
+        self.assertEqual(s2["status"], GateController.CLOSED)
+
+    def test_parking_entry_exit_and_fee(self):
+        db = Database(":memory:")
+        t0 = 1_700_000_000.0
+        r_in = db.record_parking_movement("1234АВ7", direction="IN", passage_id=1, timestamp=t0)
+        self.assertEqual(r_in["action"], "ENTRY")
+        self.assertEqual(len(db.get_active_parking_sessions()), 1)
+
+        # Выезд через 75 минут (15 бесплатных минут + 60 платных = 2.00 BYN)
+        r_out = db.record_parking_movement(
+            "1234АВ7", direction="OUT", passage_id=2,
+            timestamp=t0 + 75 * 60, free_minutes=15, hourly_rate=2.0
+        )
+        self.assertEqual(r_out["action"], "EXIT")
+        self.assertEqual(r_out["duration_minutes"], 75.0)
+        self.assertEqual(r_out["fee_amount"], 2.0)
+        self.assertEqual(len(db.get_active_parking_sessions()), 0)
+
+    def test_stabilizer_blocks_tie_until_consensus(self):
+        stab = PlateStabilizer()
+        stab.window_sec = 5.0
+        stab.min_count = 3
+        stab.min_score = 50.0
+        stab.min_consensus = 0.60
+
+        # Ничья 2 vs 2 (консенсус 0.50 < 0.60) — не должно подтверждаться
+        stab.add_observation(7, "0001НЕ6", confidence=70, quality=70, strategy="otsu", frame_id=1)
+        stab.add_observation(7, "0001НЕ8", confidence=70, quality=70, strategy="adaptive", frame_id=1)
+        stab.add_observation(7, "0001НЕ6", confidence=70, quality=70, strategy="otsu", frame_id=2)
+        stab.add_observation(7, "0001НЕ8", confidence=70, quality=70, strategy="adaptive", frame_id=2)
+        plate, _, _ = stab.is_stable(7)
+        self.assertIsNone(plate)
+
+        # Появляются 2 уверенных кадра 0001НЕ8 (консенсус 4/6 = 0.667 >= 0.60)
+        stab.add_observation(7, "0001НЕ8", confidence=88, quality=85, strategy="otsu", frame_id=3)
+        stab.add_observation(7, "0001НЕ8", confidence=90, quality=88, strategy="sharpen", frame_id=4)
+        plate, _, _ = stab.is_stable(7)
+        self.assertEqual(plate, "0001НЕ8")
 
 
 if __name__ == "__main__":

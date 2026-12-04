@@ -1,16 +1,20 @@
 """
 Главный модуль системы контроля проезда транспортных средств.
-Реализует полный конвейер:
-  Камера / Видео -> Детекция области номера -> Трекинг -> Предобработка и OCR ->
-  Нормализация и валидация -> Группировка и взвешенная оценка ->
-  Временная стабилизация -> Защита от дублирования -> Проверка доступа (SQLite) ->
-  Формирование PassageEvent и обновление локального веб-интерфейса.
+Реализует высокоскоростной неблокирующий конвейер КПП:
+  Поток захвата/трекинга (нативный FPS камеры, без фризов видео) +
+  Фоновый OCR-воркер с параллельным Tesseract ->
+  Нормализация и валидация (все типы номеров РБ) ->
+  Межкадровый консенсус и взвешенная оценка ->
+  Управление шлагбаумом (GateController) и учёт времени на территории (parking_sessions) ->
+  Локальный веб-интерфейс 127.0.0.1:5000.
 """
 
 import cv2
 import time
 import os
 import sys
+import queue
+import threading
 import logging
 from datetime import datetime
 import config
@@ -24,6 +28,7 @@ from preprocessing.image_processor import ImageProcessor
 from tracking.vehicle_tracker import VehicleTracker
 from tracking.direction import DirectionDetector
 from access.access_controller import AccessController, AccessDecision
+from access.gate_controller import GateController
 from database.database import Database
 from models import PassageEvent
 from debug_overlay import DebugOverlay
@@ -36,13 +41,12 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
-# Подавляем частые HTTP-логи опроса /latest_result от Flask/Werkzeug
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
 class VehicleAccessSystem:
-    """Автономный комплекс контроля проезда транспортных средств."""
+    """Автономный комплекс контроля проезда транспортных средств (режим КПП / парковки)."""
 
     def __init__(self, video_source=None, debug=None, headless=False):
         self.capture = VideoCapture(video_source)
@@ -55,6 +59,7 @@ class VehicleAccessSystem:
         self.direction_detector = DirectionDetector()
         self.db = Database()
         self.access_ctrl = AccessController(self.db)
+        self.gate = GateController()
         self.debug = DebugOverlay(enabled=debug if debug is not None else config.DEBUG_MODE)
         self.headless = headless
 
@@ -70,94 +75,62 @@ class VehicleAccessSystem:
         self._frame_skip = max(1, getattr(config, "FRAME_SKIP", 1))
         self._skip_counter = 0
 
+        self._state_lock = threading.Lock()
+        self._ocr_queue: queue.Queue = queue.Queue(maxsize=1)
+        self._worker_thread: threading.Thread | None = None
+
         os.makedirs(config.IMAGES_DIR, exist_ok=True)
 
-    def process_frame(self, frame) -> None:
-        """Выполняет полный цикл обнаружения, распознавания, стабилизации и контроля доступа."""
-        if frame is None or frame.size == 0:
-            return
-
-        t_start = time.time()
+    def _prepare_detection_step(self, frame) -> tuple[list, list[tuple[int, object]]]:
+        """Обновляет детекцию, трекер и базовое состояние кадра (быстро, без OCR)."""
         h, w = frame.shape[:2]
         if not self._line_initialized:
             self.direction_detector.set_line_from_frame(h, config.DIRECTION_LINE_RATIO)
             self._line_initialized = True
 
-        self.system_state = {
-            "frame_count": self.frame_count,
-            "detections": 0,
-            "candidate_plate": None,
-            "ocr_confidence": 0.0,
-            "observations": 0,
-            "best_hypothesis": None,
-            "score": 0.0,
-            "status": "IDLE",
-            "access": None,
-            "passage_confirmed": False,
-            "direction": "UNKNOWN",
-            "lighting": ImageProcessor.analyze_lighting(frame),
-            "line_y": self.direction_detector.line_y if config.DIRECTION_ENABLED else None,
-            "tracked_boxes": [],
-        }
-
-        # 1. Детекция кандидатов номерной области
         detections = self.detector.detect(frame)
-        self.system_state["detections"] = len(detections)
 
-        # 2. Обновление треков ТС
-        tracks = self.tracker.update(detections)
-
-        tracked_boxes = []
-        active_tracks = [
-            (tid, v) for tid, v in tracks.items() if v.disappeared == 0
-        ]
-
-        # Отображение рамок для отладки
-        for tid, vehicle in active_tracks:
-            tracked_boxes.append({
-                "track_id": tid,
-                "bbox": vehicle.bbox,
-                "confirmed": vehicle.event_created,
-                "plate": vehicle.best_plate,
+        with self._state_lock:
+            tracks = self.tracker.update(detections)
+            active_tracks = [(tid, v) for tid, v in tracks.items() if v.disappeared == 0]
+            tracked_boxes = [
+                {
+                    "track_id": tid,
+                    "bbox": v.bbox,
+                    "confirmed": v.event_created,
+                    "plate": v.best_plate,
+                }
+                for tid, v in active_tracks
+            ]
+            gate_state = self.gate.get_state()
+            self.system_state.update({
+                "frame_count": self.frame_count,
+                "detections": len(detections),
+                "lighting": ImageProcessor.analyze_lighting(frame),
+                "line_y": self.direction_detector.line_y if config.DIRECTION_ENABLED else None,
+                "tracked_boxes": tracked_boxes,
+                "gate": gate_state,
             })
-        self.system_state["tracked_boxes"] = tracked_boxes
+            if not active_tracks:
+                self.system_state["status"] = "SEARCHING"
+                self.system_state["candidate_plate"] = None
+                self.system_state["observations"] = 0
 
-        if not active_tracks:
-            self._handle_completed_tracks()
-            self.stabilizer.cleanup_expired()
-            self.system_state["status"] = "SEARCHING"
+        return detections, active_tracks
+
+    def _process_track_ocr(self, frame, frame_id: int, tid: int, vehicle,
+                           plate_crop) -> None:
+        """Выполняет OCR, нормализацию, валидацию и стабилизацию для одного трека."""
+        t_start = time.time()
+        try:
+            ocr_results = self.ocr_engine.recognize(
+                plate_crop, frame_id=frame_id, bbox=vehicle.bbox
+            )
+        except Exception as e:
+            logger.error(f"Ошибка OCR на кадре {frame_id}: {e}")
             return
 
-        # 3. Обрабатываем до 2 активных треков (но не более 1 OCR-прогона на кадр для фоновых)
-        processed_any = False
-        now_ts = time.time()
-        for tid, vehicle in active_tracks[:2]:
-            if vehicle.event_created:
-                self.system_state["status"] = "CONFIRMED"
-                self.system_state["best_hypothesis"] = vehicle.best_plate
-                continue
-
-            if now_ts < self._ocr_backoff_until.get(tid, 0.0):
-                continue
-
-            if processed_any:
-                continue
-
-            processed_any = True
-            plate_crop = self.detector.extract_plate_region(frame, vehicle.bbox)
-            if plate_crop is None or plate_crop.size == 0:
-                continue
-
-            # 4. Множественное OCR
-            try:
-                ocr_results = self.ocr_engine.recognize(
-                    plate_crop, frame_id=self.frame_count, bbox=vehicle.bbox
-                )
-            except Exception as e:
-                logger.error(f"Ошибка OCR на кадре {self.frame_count}: {e}")
-                continue
-
-            # 5. Нормализация + Валидация + Добавление в буфер стабилизации
+        with self._state_lock:
             valid_in_frame = 0
             for res in ocr_results:
                 clean = self.normalizer.full_normalize(res.text)
@@ -169,6 +142,7 @@ class VehicleAccessSystem:
                         confidence=res.confidence,
                         quality=res.image_quality,
                         strategy=res.strategy,
+                        frame_id=frame_id,
                     )
                     self.system_state["candidate_plate"] = clean
                     self.system_state["ocr_confidence"] = res.confidence
@@ -177,7 +151,7 @@ class VehicleAccessSystem:
                 streak = self._empty_ocr_streak.get(tid, 0) + 1
                 self._empty_ocr_streak[tid] = streak
                 if streak >= 3:
-                    self._ocr_backoff_until[tid] = time.time() + 1.0
+                    self._ocr_backoff_until[tid] = time.time() + 0.8
             else:
                 self._empty_ocr_streak[tid] = 0
 
@@ -189,34 +163,31 @@ class VehicleAccessSystem:
                 self.system_state["best_hypothesis"] = best_hyp["plate"]
                 self.system_state["score"] = best_hyp["score"]
 
-            # 6. Проверка стабилизации
             plate, score, count = self.stabilizer.is_stable(tid)
             if not plate:
-                # Блок 37: таймаут ожидания уверенного результата -> RECOGNITION_UNCERTAIN
                 elapsed_wait = time.time() - vehicle.created_at
                 if elapsed_wait >= config.MAX_RECOGNITION_WAIT_SEC and len(obs_window) > 0:
-                    self._record_uncertain(frame, plate_crop, tid, vehicle, best_hyp, time.time() - t_start)
+                    self._record_uncertain(
+                        frame, plate_crop, tid, vehicle, best_hyp, time.time() - t_start
+                    )
                 else:
                     self.system_state["status"] = "STABILIZING" if obs_window else "SEARCHING"
-                continue
+                return
 
             self.system_state["status"] = "STABLE"
 
-            # 7. Защита от дублирования (Блок 17)
             if self._is_duplicate(plate):
                 vehicle.event_created = True
                 vehicle.best_plate = plate
                 self.system_state["status"] = "DUPLICATE"
-                logger.debug(f"Дубликат подавлен (cooldown): {plate}")
-                continue
+                return
 
-            # 8. Подтверждение проезда и проверка доступа
-            confirmed_plate, final_score, final_count = self.stabilizer.confirm_passage(tid)
+            confirmed_plate, final_score, _ = self.stabilizer.confirm_passage(tid)
             if not confirmed_plate:
-                continue
+                return
 
             details = self.stabilizer.get_last_details(tid)
-            avg_conf = details.get("avg_confidence", self.system_state["ocr_confidence"])
+            avg_conf = details.get("avg_confidence", self.system_state.get("ocr_confidence", 0.0))
             direction = (
                 self.direction_detector.detect_direction(vehicle)
                 if config.DIRECTION_ENABLED else "UNKNOWN"
@@ -224,25 +195,66 @@ class VehicleAccessSystem:
             vehicle.event_created = True
             vehicle.add_plate(confirmed_plate, final_score, avg_conf)
 
-            self._finalize_passage(
-                frame=frame,
-                plate_crop=plate_crop,
-                plate=confirmed_plate,
-                confidence=avg_conf,
-                score=final_score,
-                direction=direction,
-                processing_time=time.time() - t_start,
-            )
+        self._finalize_passage(
+            frame=frame,
+            plate_crop=plate_crop,
+            plate=confirmed_plate,
+            confidence=avg_conf,
+            score=final_score,
+            direction=direction,
+            processing_time=time.time() - t_start,
+        )
 
-        if not processed_any and self.system_state["status"] == "IDLE":
-            self.system_state["status"] = "SEARCHING"
+    def process_frame(self, frame) -> None:
+        """Синхронный шаг обработки кадра (для видеофайлов и тестов)."""
+        if frame is None or frame.size == 0:
+            return
 
-        self._handle_completed_tracks()
-        self.stabilizer.cleanup_expired()
+        _, active_tracks = self._prepare_detection_step(frame)
+        if not active_tracks:
+            with self._state_lock:
+                self._handle_completed_tracks()
+                self.stabilizer.cleanup_expired()
+            return
+
+        now_ts = time.time()
+        processed_any = False
+        for tid, vehicle in active_tracks[:2]:
+            if vehicle.event_created:
+                self.system_state["status"] = "CONFIRMED"
+                self.system_state["best_hypothesis"] = vehicle.best_plate
+                continue
+            if now_ts < self._ocr_backoff_until.get(tid, 0.0) or processed_any:
+                continue
+
+            processed_any = True
+            plate_crop = self.detector.extract_plate_region(frame, vehicle.bbox)
+            if plate_crop is not None and plate_crop.size > 0:
+                self._process_track_ocr(frame, self.frame_count, tid, vehicle, plate_crop)
+
+        with self._state_lock:
+            self._handle_completed_tracks()
+            self.stabilizer.cleanup_expired()
+
+    def _ocr_worker_loop(self) -> None:
+        """Фоновый поток OCR для живой камеры (не тормозит видеопоток)."""
+        while self.running:
+            try:
+                task = self._ocr_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                frame, frame_id, tid, vehicle, plate_crop = task
+                if not vehicle.event_created:
+                    self._process_track_ocr(frame, frame_id, tid, vehicle, plate_crop)
+            except Exception as e:
+                logger.error(f"Ошибка фонового OCR-воркера: {e}")
+            finally:
+                self._ocr_queue.task_done()
 
     def _finalize_passage(self, frame, plate_crop, plate: str, confidence: float,
                           score: float, direction: str, processing_time: float) -> None:
-        """Выполняет проверку доступа, сохраняет фото и фиксирует PassageEvent в SQLite."""
+        """Выполняет проверку доступа, управляет шлагбаумом и сохраняет PassageEvent."""
         img_path, plate_path = self._save_photos(frame, plate_crop, plate)
 
         try:
@@ -268,8 +280,9 @@ class VehicleAccessSystem:
             plate_type=plate_type,
         )
 
+        passage_id = 0
         try:
-            self.db.add_passage(
+            passage_id = self.db.add_passage_with_id(
                 plate=event.plate,
                 access_status=event.access_status,
                 access_reason=event.access_reason,
@@ -285,24 +298,40 @@ class VehicleAccessSystem:
         except Exception as e:
             logger.error(f"Ошибка записи события в SQLite: {e}")
 
-        self._cooldown_cache[plate] = time.time()
+        gate_state = self.gate.get_state()
+        if decision.is_allowed:
+            gate_state = self.gate.trigger_auto_open(plate, decision.reason)
+            if getattr(config, "PARKING_MODE_ENABLED", True):
+                try:
+                    self.db.record_parking_movement(
+                        plate, direction=direction, passage_id=passage_id, timestamp=event.timestamp
+                    )
+                except Exception as e:
+                    logger.error(f"Ошибка учёта времени пребывания: {e}")
+
         display_plate = self.normalizer.format_display(plate, plate_type)
-        self.latest_result = {
-            "plate": plate,
-            "display_plate": display_plate,
-            "plate_type": plate_type,
-            "plate_type_label": plate_type_label,
-            "access_status": decision.status,
-            "access_reason": decision.reason,
-            "confidence": round(confidence, 1),
-            "score": round(score, 2),
-            "direction": direction,
-            "timestamp": datetime.now().strftime("%H:%M:%S"),
-        }
-        self.system_state["access"] = decision.is_allowed
-        self.system_state["passage_confirmed"] = True
-        self.system_state["direction"] = direction
-        self.system_state["status"] = "PASSAGE_CONFIRMED"
+        with self._state_lock:
+            self._cooldown_cache[plate] = time.time()
+            self.latest_result = {
+                "passage_id": passage_id,
+                "plate": plate,
+                "display_plate": display_plate,
+                "plate_type": plate_type,
+                "plate_type_label": plate_type_label,
+                "access_status": decision.status,
+                "access_reason": decision.reason,
+                "confidence": round(confidence, 1),
+                "score": round(score, 2),
+                "direction": direction,
+                "has_plate_photo": bool(plate_path),
+                "has_full_photo": bool(img_path),
+                "timestamp": datetime.now().strftime("%H:%M:%S"),
+            }
+            self.system_state["access"] = decision.is_allowed
+            self.system_state["passage_confirmed"] = True
+            self.system_state["direction"] = direction
+            self.system_state["status"] = "PASSAGE_CONFIRMED"
+            self.system_state["gate"] = gate_state
 
         region = self.validator.get_region_name(plate) or "?"
         logger.info(
@@ -346,7 +375,6 @@ class VehicleAccessSystem:
         logger.warning(f"Неуверенное распознавание (трек {tid}): {plate_text} — {reason}")
 
     def _handle_completed_tracks(self) -> None:
-        """Очищает буферы ушедших из кадра треков."""
         completed = self.tracker.get_completed_tracks()
         if not completed:
             return
@@ -387,29 +415,60 @@ class VehicleAccessSystem:
 
         try:
             with self.capture as cap:
+                is_file = cap.is_file_source()
                 logger.info(f"Видеопоток открыт: {cap.get_frame_size()} @ {cap.get_fps():.1f} FPS")
+
+                if not is_file:
+                    self._worker_thread = threading.Thread(
+                        target=self._ocr_worker_loop, daemon=True
+                    )
+                    self._worker_thread.start()
+
                 while self.running:
                     try:
                         frame = cap.read()
                     except Exception as e:
                         logger.error(f"Ошибка чтения кадра: {e}")
-                        time.sleep(0.5)
+                        time.sleep(0.3)
                         continue
 
                     if frame is None:
-                        if cap.is_file_source():
+                        if is_file:
                             logger.info(f"Видеофайл завершён ({self.frame_count} кадров)")
                             break
-                        time.sleep(0.2)
+                        time.sleep(0.15)
                         continue
 
                     self.frame_count += 1
                     self._skip_counter += 1
                     if self._skip_counter >= self._frame_skip:
                         self._skip_counter = 0
-                        self.process_frame(frame)
+                        if is_file:
+                            self.process_frame(frame)
+                        else:
+                            # Неблокирующий режим для USB-камеры: видео не тормозит во время OCR
+                            _, active_tracks = self._prepare_detection_step(frame)
+                            if active_tracks and self._ocr_queue.empty():
+                                now_ts = time.time()
+                                for tid, vehicle in active_tracks[:2]:
+                                    if vehicle.event_created or now_ts < self._ocr_backoff_until.get(tid, 0.0):
+                                        continue
+                                    crop = self.detector.extract_plate_region(frame, vehicle.bbox)
+                                    if crop is not None and crop.size > 0:
+                                        try:
+                                            self._ocr_queue.put_nowait(
+                                                (frame.copy(), self.frame_count, tid, vehicle, crop)
+                                            )
+                                        except queue.Full:
+                                            pass
+                                        break
+                            with self._state_lock:
+                                self._handle_completed_tracks()
+                                self.stabilizer.cleanup_expired()
 
-                    display = self.debug.draw(frame, self.system_state)
+                    with self._state_lock:
+                        state_snapshot = dict(self.system_state)
+                    display = self.debug.draw(frame, state_snapshot)
                     self.latest_frame = display
 
                     if not self.headless:
@@ -421,9 +480,8 @@ class VehicleAccessSystem:
                             self.debug.toggle()
                         elif cv2.getWindowProperty("Vehicle Access System", cv2.WND_PROP_VISIBLE) < 1:
                             break
-                    else:
-                        if cap.is_file_source():
-                            time.sleep(0.01)
+                    elif is_file:
+                        time.sleep(0.01)
 
         except Exception as e:
             logger.critical(f"Критическая ошибка цикла обработки: {e}", exc_info=True)
@@ -436,6 +494,10 @@ class VehicleAccessSystem:
             self.capture.release()
         except Exception:
             pass
+        try:
+            self.ocr_engine.close()
+        except Exception:
+            pass
         if not self.headless:
             try:
                 cv2.destroyAllWindows()
@@ -445,7 +507,6 @@ class VehicleAccessSystem:
 
 
 if __name__ == "__main__":
-    import threading
     from web.app import create_app, app as flask_app
     import config as cfg
 

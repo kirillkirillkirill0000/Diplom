@@ -1,12 +1,30 @@
 {% extends "base.html" %}
-{% block title %}Главная — Контроль проезда ТС{% endblock %}
+{% block title %}Главная — Панель оператора КПП{% endblock %}
 
 {% block content %}
 <div class="page-header">
-    <h1>Панель управления КПП</h1>
-    <button type="button" class="btn btn-sm" id="toggleDebugBtn" onclick="toggleDebug()">
-        Отладка: {{ 'ВКЛ' if debug_enabled else 'ВЫКЛ' }}
-    </button>
+    <h1>Панель оператора КПП</h1>
+    <div class="header-actions">
+        <button type="button" class="btn btn-sm" id="soundToggleBtn" onclick="toggleSound()">Звук: ВЫКЛ</button>
+        <button type="button" class="btn btn-sm" id="toggleDebugBtn" onclick="toggleDebug()">
+            Отладка: {{ 'ВКЛ' if debug_enabled else 'ВЫКЛ' }}
+        </button>
+    </div>
+</div>
+
+<!-- Виртуальный шлагбаум + суточные KPI -->
+<div class="gate-bar {% if gate.is_open %}gate-open{% else %}gate-closed{% endif %}" id="gateBar">
+    <div class="gate-info">
+        <span class="gate-dot"></span>
+        <div>
+            <div class="gate-title" id="gateLabel">ШЛАГБАУМ: {{ gate.label }}</div>
+            <div class="gate-sub" id="gateReason">{{ gate.reason }}{% if gate.is_open %} (закрытие через {{ gate.remaining_sec }} с){% endif %}</div>
+        </div>
+    </div>
+    <div class="gate-controls">
+        <button type="button" class="btn btn-success btn-sm" onclick="manualGateOpen()">Открыть шлагбаум вручную</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="manualGateClose()">Закрыть</button>
+    </div>
 </div>
 
 <div class="stats-grid">
@@ -30,7 +48,7 @@
 
 <div class="grid-2">
     <div class="card">
-        <h2>Видеопоток</h2>
+        <h2>Видеопоток (реальное время)</h2>
         <div class="video-container">
             <img src="{{ url_for('video_feed') }}" alt="Видеопоток" class="video-stream" id="videoFeed">
         </div>
@@ -41,12 +59,20 @@
         <div id="latestResult" class="result-box">
             <p class="result-plate">—</p>
             <p class="result-type" id="metricType"></p>
+            <div id="plateThumbWrap" style="display:none; margin: 0.5rem auto;">
+                <img id="plateThumbImg" src="" alt="Вырезанный номер" class="preview-plate-img">
+            </div>
             <p class="result-status">Ожидание...</p>
             <p class="result-reason"></p>
             <div class="result-metrics">
                 <span id="metricConf">Confidence: —</span>
                 <span id="metricScore">Score: —</span>
                 <span id="metricDir">Направление: —</span>
+            </div>
+            <div id="quickAllowWrap" style="display:none; margin-top: 1rem;">
+                <button type="button" class="btn btn-primary btn-sm" onclick="quickAllowLatest()">
+                    + Добавить номер в базу и пропустить
+                </button>
             </div>
             <p class="result-pipeline" id="pipelineState">Состояние: IDLE</p>
         </div>
@@ -55,36 +81,42 @@
 
 <div class="grid-2">
     <div class="card">
-        <h2>Разрешённые ТС ({{ vehicles|length }})</h2>
+        <h2>Сейчас на территории (<span id="parkingCount">{{ active_parking|length }}</span>)</h2>
         <div class="table-scroll">
             <table>
                 <thead>
                     <tr>
                         <th>Номер</th>
-                        <th>Описание</th>
-                        <th>Статус</th>
-                        <th>Действует до</th>
+                        <th>Время въезда</th>
+                        <th>На объекте</th>
+                        <th>Действие</th>
                     </tr>
                 </thead>
-                <tbody>
-                    {% for v in vehicles[:5] %}
+                <tbody id="activeParkingBody">
+                    {% for s in active_parking %}
                     <tr>
-                        <td class="plate-text">{{ v.plate }}</td>
-                        <td>{{ v.description or '—' }}</td>
+                        <td class="plate-text">{{ s.plate }}</td>
+                        <td>{{ s.entry_time_str }}</td>
+                        <td>{{ s.elapsed_minutes }} мин</td>
                         <td>
-                            {% if v.access_allowed %}
-                                <span class="badge badge-success">Разрешён</span>
-                            {% else %}
-                                <span class="badge badge-danger">Заблокирован</span>
-                            {% endif %}
+                            <form method="POST" action="{{ url_for('parking_checkout', session_id=s.id) }}" class="inline">
+                                <button class="btn btn-sm">Отметить выезд</button>
+                            </form>
                         </td>
-                        <td>{{ v.valid_until or 'Бессрочно' }}</td>
                     </tr>
                     {% endfor %}
+                    {% if not active_parking %}
+                    <tr><td colspan="4" class="sub-note">На территории нет активных ТС.</td></tr>
+                    {% endif %}
                 </tbody>
             </table>
         </div>
-        <a href="{{ url_for('vehicles_list') }}" class="btn-link">Все ТС →</a>
+        {% if closed_parking %}
+        <div class="sub-note" style="margin-top: 0.75rem;">
+            Последний выезд: <strong>{{ closed_parking[0].plate }}</strong> —
+            {{ closed_parking[0].duration_minutes }} мин ({{ closed_parking[0].fee_amount }} BYN)
+        </div>
+        {% endif %}
     </div>
 
     <div class="card">
@@ -99,7 +131,7 @@
                         <th>Время</th>
                     </tr>
                 </thead>
-                <tbody>
+                <tbody id="recentPassagesBody">
                     {% for p in passages %}
                     <tr>
                         <td class="plate-text">
@@ -133,6 +165,30 @@ const lightingNames = {
     GLARE: 'Засветка / блики',
     LOW_CONTRAST: 'Низкий контраст (туман/дождь)'
 };
+let lastPassageKey = null;
+let lastLatestPlate = null;
+let soundEnabled = false;
+
+function toggleSound() {
+    soundEnabled = !soundEnabled;
+    document.getElementById('soundToggleBtn').textContent = 'Звук: ' + (soundEnabled ? 'ВКЛ' : 'ВЫКЛ');
+}
+
+function playBeep(allowed) {
+    if (!soundEnabled || !window.AudioContext) return;
+    try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = allowed ? 880 : 320;
+        gain.gain.value = 0.08;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + (allowed ? 0.14 : 0.28));
+    } catch (e) {}
+}
 
 function toggleDebug() {
     fetch('/api/toggle_debug', { method: 'POST' })
@@ -144,46 +200,158 @@ function toggleDebug() {
         .catch(() => {});
 }
 
-function updateResult() {
-    fetch('/latest_result')
+function renderGate(gate) {
+    if (!gate) return;
+    const bar = document.getElementById('gateBar');
+    bar.className = 'gate-bar ' + (gate.is_open ? 'gate-open' : 'gate-closed');
+    document.getElementById('gateLabel').textContent = 'ШЛАГБАУМ: ' + gate.label;
+    let sub = gate.reason || '';
+    if (gate.is_open) sub += ` (закрытие через ${gate.remaining_sec} с)`;
+    document.getElementById('gateReason').textContent = sub;
+}
+
+function manualGateOpen() {
+    const reason = prompt('Причина ручного открытия шлагбаума:', 'Служебный пропуск / гость по звонку');
+    if (reason === null) return;
+    fetch('/api/gate/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plate: lastLatestPlate || '', reason })
+    }).then(r => r.json()).then(d => {
+        if (d.gate) renderGate(d.gate);
+        refreshDashboard();
+    }).catch(() => {});
+}
+
+function manualGateClose() {
+    fetch('/api/gate/close', { method: 'POST' })
+        .then(r => r.json())
+        .then(d => { if (d.gate) renderGate(d.gate); })
+        .catch(() => {});
+}
+
+function quickAllowLatest() {
+    if (!lastLatestPlate) return;
+    fetch('/api/quick_allow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plate: lastLatestPlate, description: 'Добавлен с панели КПП' })
+    }).then(r => r.json()).then(d => {
+        if (d.ok) {
+            if (d.gate) renderGate(d.gate);
+            refreshDashboard();
+        } else {
+            alert(d.error || 'Не удалось добавить номер');
+        }
+    }).catch(() => {});
+}
+
+function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    }[c]));
+}
+
+function refreshDashboard() {
+    fetch('/api/dashboard_state')
         .then(r => r.json())
         .then(data => {
-            const el = document.getElementById('latestResult');
-            const stateEl = document.getElementById('pipelineState');
+            renderGate(data.gate);
             if (data.today_stats) {
                 document.getElementById('statTotal').textContent = data.today_stats.total;
                 document.getElementById('statAllowed').textContent = data.today_stats.allowed;
                 document.getElementById('statDenied').textContent = data.today_stats.denied;
                 document.getElementById('statUncertain').textContent = data.today_stats.uncertain;
             }
+
+            const stateEl = document.getElementById('pipelineState');
             if (stateEl) {
-                let st = data.system_status || 'IDLE';
                 const lightLabel = lightingNames[data.lighting] || data.lighting || 'Норма';
-                st += ` | Условия: ${lightLabel}`;
+                let st = `${data.system_status || 'IDLE'} | ${lightLabel}`;
                 if (data.candidate_plate) {
                     st += ` | Кандидат: ${data.candidate_plate} (набл.: ${data.observations || 0})`;
                 }
                 stateEl.textContent = 'Состояние: ' + st;
             }
-            if (data.plate && data.plate !== '-') {
-                el.querySelector('.result-plate').textContent = data.display_plate || data.plate;
-                document.getElementById('metricType').textContent = data.plate_type_label || '';
-                const allowed = data.access_status === 'ALLOWED';
+
+            const res = data.latest || {};
+            const el = document.getElementById('latestResult');
+            if (res.plate && res.plate !== '-') {
+                lastLatestPlate = res.plate;
+                const key = `${res.plate}_${res.timestamp || ''}`;
+                if (lastPassageKey !== null && lastPassageKey !== key) {
+                    playBeep(res.access_status === 'ALLOWED');
+                }
+                lastPassageKey = key;
+
+                el.querySelector('.result-plate').textContent = res.display_plate || res.plate;
+                document.getElementById('metricType').textContent = res.plate_type_label || '';
+
+                const thumbWrap = document.getElementById('plateThumbWrap');
+                if (res.passage_id && res.has_plate_photo) {
+                    document.getElementById('plateThumbImg').src = `/journal/plate_photo/${res.passage_id}?t=${encodeURIComponent(res.timestamp || '')}`;
+                    thumbWrap.style.display = 'block';
+                } else {
+                    thumbWrap.style.display = 'none';
+                }
+
+                const allowed = res.access_status === 'ALLOWED';
                 const statusEl = el.querySelector('.result-status');
                 statusEl.textContent = allowed ? 'ДОСТУП РАЗРЕШЁН' : 'ДОСТУП ЗАПРЕЩЁН';
                 statusEl.className = 'result-status ' + (allowed ? 'text-success' : 'text-danger');
-                el.querySelector('.result-reason').textContent = data.access_reason || '';
+                el.querySelector('.result-reason').textContent = res.access_reason || '';
                 document.getElementById('metricConf').textContent =
-                    'Confidence: ' + (data.confidence !== null && data.confidence !== undefined ? data.confidence + '%' : '—');
+                    'Confidence: ' + (res.confidence !== null && res.confidence !== undefined ? res.confidence + '%' : '—');
                 document.getElementById('metricScore').textContent =
-                    'Score: ' + (data.score !== null && data.score !== undefined ? data.score : '—');
+                    'Score: ' + (res.score !== null && res.score !== undefined ? res.score : '—');
                 document.getElementById('metricDir').textContent =
-                    'Направление: ' + (data.direction || 'UNKNOWN');
+                    'Направление: ' + (res.direction || 'UNKNOWN');
+
+                document.getElementById('quickAllowWrap').style.display =
+                    (res.access_status === 'DENIED') ? 'block' : 'none';
+            }
+
+            // Живое обновление таблицы последних проездов
+            if (Array.isArray(data.recent_passages)) {
+                const tbody = document.getElementById('recentPassagesBody');
+                tbody.innerHTML = data.recent_passages.map(p => {
+                    let badge = '<span class="badge badge-danger">Запрещён</span>';
+                    if (p.access_status === 'ALLOWED') badge = '<span class="badge badge-success">Допущен</span>';
+                    else if (p.access_status === 'RECOGNITION_UNCERTAIN') badge = '<span class="badge badge-warning">Не распознан</span>';
+                    const edited = p.is_edited ? ' <span class="badge badge-warning">ред.</span>' : '';
+                    return `<tr>
+                        <td class="plate-text">${escapeHtml(p.plate)}${edited}</td>
+                        <td>${badge}</td>
+                        <td>${escapeHtml(p.access_reason || '—')}</td>
+                        <td>${escapeHtml(p.created_at)}</td>
+                    </tr>`;
+                }).join('');
+            }
+
+            // Живое обновление списка ТС на территории
+            if (Array.isArray(data.active_parking)) {
+                document.getElementById('parkingCount').textContent = data.active_parking.length;
+                const pbody = document.getElementById('activeParkingBody');
+                if (data.active_parking.length === 0) {
+                    pbody.innerHTML = '<tr><td colspan="4" class="sub-note">На территории нет активных ТС.</td></tr>';
+                } else {
+                    pbody.innerHTML = data.active_parking.map(s => `
+                        <tr>
+                            <td class="plate-text">${escapeHtml(s.plate)}</td>
+                            <td>${escapeHtml(s.entry_time_str)}</td>
+                            <td>${escapeHtml(s.elapsed_minutes)} мин</td>
+                            <td>
+                                <form method="POST" action="/parking/checkout/${s.id}" class="inline">
+                                    <button class="btn btn-sm">Отметить выезд</button>
+                                </form>
+                            </td>
+                        </tr>`).join('');
+                }
             }
         })
         .catch(() => {});
 }
-setInterval(updateResult, 1500);
-updateResult();
+setInterval(refreshDashboard, 1200);
+refreshDashboard();
 </script>
 {% endblock %}

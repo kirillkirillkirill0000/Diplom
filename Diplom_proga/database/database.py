@@ -78,12 +78,26 @@ class Database:
                     created_at TEXT DEFAULT (datetime('now', 'localtime'))
                 );
 
+                CREATE TABLE IF NOT EXISTS parking_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plate TEXT NOT NULL,
+                    entry_time REAL NOT NULL,
+                    exit_time REAL,
+                    entry_passage_id INTEGER,
+                    exit_passage_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    duration_minutes REAL DEFAULT 0,
+                    fee_amount REAL DEFAULT 0,
+                    note TEXT DEFAULT ''
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_passages_plate ON passages(plate);
                 CREATE INDEX IF NOT EXISTS idx_passages_timestamp ON passages(timestamp);
                 CREATE INDEX IF NOT EXISTS idx_passages_created ON passages(created_at);
                 CREATE INDEX IF NOT EXISTS idx_vehicles_plate ON vehicles(plate);
                 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id);
                 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+                CREATE INDEX IF NOT EXISTS idx_parking_status ON parking_sessions(status, plate);
             """)
             # Безопасная миграция для существующих БД без новых столбцов
             existing_cols = {
@@ -192,11 +206,24 @@ class Database:
                     plate_image_path: str = None, direction: str = "IN",
                     processing_time: float = 0, timestamp: float = None,
                     plate_type: str = "") -> bool:
+        return self.add_passage_with_id(
+            plate=plate, access_status=access_status, access_reason=access_reason,
+            confidence=confidence, score=score, image_path=image_path,
+            plate_image_path=plate_image_path, direction=direction,
+            processing_time=processing_time, timestamp=timestamp,
+            plate_type=plate_type,
+        ) > 0
+
+    def add_passage_with_id(self, plate: str, access_status: str, access_reason: str = "",
+                            confidence: float = 0, score: float = 0, image_path: str = None,
+                            plate_image_path: str = None, direction: str = "IN",
+                            processing_time: float = 0, timestamp: float = None,
+                            plate_type: str = "") -> int:
         if timestamp is None:
             timestamp = time.time()
         conn = self._get_conn()
         try:
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO passages (plate, timestamp, access_status, access_reason, "
                 "confidence, score, image_path, plate_image_path, direction, processing_time, plate_type) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -204,7 +231,7 @@ class Database:
                  confidence, score, image_path, plate_image_path, direction, processing_time, plate_type or "")
             )
             conn.commit()
-            return True
+            return int(cur.lastrowid or 0)
         finally:
             self._close_conn(conn)
 
@@ -379,5 +406,120 @@ class Database:
             params.extend([limit, offset])
             rows = conn.execute(query, params).fetchall()
             return [dict(r) for r in rows]
+        finally:
+            self._close_conn(conn)
+
+    # === Учёт времени пребывания (режим парковки / КПП) ===
+
+    @staticmethod
+    def _calculate_parking_fee(duration_min: float, free_minutes: int, hourly_rate: float) -> float:
+        billable = max(0.0, duration_min - max(0, free_minutes))
+        if billable <= 0:
+            return 0.0
+        return round((billable / 60.0) * max(0.0, hourly_rate), 2)
+
+    def record_parking_movement(self, plate: str, direction: str = "UNKNOWN",
+                                passage_id: int = None, timestamp: float = None,
+                                free_minutes: int = None, hourly_rate: float = None) -> dict:
+        """
+        Фиксирует въезд/выезд ТС на территорию и рассчитывает время пребывания и тариф.
+        """
+        now = timestamp if timestamp is not None else time.time()
+        free_min = config.PARKING_FREE_MINUTES if free_minutes is None else free_minutes
+        rate = config.PARKING_HOURLY_RATE_BYN if hourly_rate is None else hourly_rate
+        plate_u = plate.upper()
+
+        conn = self._get_conn()
+        try:
+            active = conn.execute(
+                "SELECT * FROM parking_sessions WHERE plate = ? AND status = 'ACTIVE' "
+                "ORDER BY entry_time DESC LIMIT 1",
+                (plate_u,)
+            ).fetchone()
+
+            if direction == "OUT" and active is not None:
+                dur_min = max(0.0, round((now - active["entry_time"]) / 60.0, 1))
+                fee = self._calculate_parking_fee(dur_min, free_min, rate)
+                conn.execute(
+                    "UPDATE parking_sessions SET exit_time = ?, exit_passage_id = ?, "
+                    "status = 'CLOSED', duration_minutes = ?, fee_amount = ? WHERE id = ?",
+                    (now, passage_id, dur_min, fee, active["id"])
+                )
+                conn.commit()
+                return {"action": "EXIT", "duration_minutes": dur_min, "fee_amount": fee}
+
+            if active is None and direction in ("IN", "UNKNOWN"):
+                conn.execute(
+                    "INSERT INTO parking_sessions (plate, entry_time, entry_passage_id, status) "
+                    "VALUES (?, ?, ?, 'ACTIVE')",
+                    (plate_u, now, passage_id)
+                )
+                conn.commit()
+                return {"action": "ENTRY", "duration_minutes": 0.0, "fee_amount": 0.0}
+
+            return {"action": "NONE", "duration_minutes": 0.0, "fee_amount": 0.0}
+        finally:
+            self._close_conn(conn)
+
+    def close_parking_session_manual(self, session_id: int, free_minutes: int = None,
+                                     hourly_rate: float = None) -> Optional[dict]:
+        """Закрывает активную сессию парковки вручную (отметка выезда оператором)."""
+        now = time.time()
+        free_min = config.PARKING_FREE_MINUTES if free_minutes is None else free_minutes
+        rate = config.PARKING_HOURLY_RATE_BYN if hourly_rate is None else hourly_rate
+        conn = self._get_conn()
+        try:
+            row = conn.execute(
+                "SELECT * FROM parking_sessions WHERE id = ? AND status = 'ACTIVE'",
+                (session_id,)
+            ).fetchone()
+            if not row:
+                return None
+            dur_min = max(0.0, round((now - row["entry_time"]) / 60.0, 1))
+            fee = self._calculate_parking_fee(dur_min, free_min, rate)
+            conn.execute(
+                "UPDATE parking_sessions SET exit_time = ?, status = 'CLOSED', "
+                "duration_minutes = ?, fee_amount = ?, note = 'Закрыто оператором' WHERE id = ?",
+                (now, dur_min, fee, session_id)
+            )
+            conn.commit()
+            return {"id": session_id, "plate": row["plate"], "duration_minutes": dur_min, "fee_amount": fee}
+        finally:
+            self._close_conn(conn)
+
+    def get_active_parking_sessions(self, limit: int = 50) -> list[dict]:
+        conn = self._get_conn()
+        try:
+            now = time.time()
+            rows = conn.execute(
+                "SELECT * FROM parking_sessions WHERE status = 'ACTIVE' "
+                "ORDER BY entry_time DESC LIMIT ?",
+                (limit,)
+            ).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                d["elapsed_minutes"] = max(0, int((now - d["entry_time"]) // 60))
+                d["entry_time_str"] = datetime.fromtimestamp(d["entry_time"]).strftime("%H:%M:%S")
+                result.append(d)
+            return result
+        finally:
+            self._close_conn(conn)
+
+    def get_closed_parking_sessions(self, limit: int = 20) -> list[dict]:
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM parking_sessions WHERE status = 'CLOSED' "
+                "ORDER BY exit_time DESC LIMIT ?",
+                (limit,)
+            ).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                d["entry_time_str"] = datetime.fromtimestamp(d["entry_time"]).strftime("%H:%M:%S")
+                d["exit_time_str"] = datetime.fromtimestamp(d["exit_time"]).strftime("%H:%M:%S") if d["exit_time"] else "—"
+                result.append(d)
+            return result
         finally:
             self._close_conn(conn)
