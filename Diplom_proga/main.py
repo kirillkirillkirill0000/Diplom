@@ -5,7 +5,7 @@
   Фоновый OCR-воркер с параллельным Tesseract ->
   Нормализация и валидация (все типы номеров РБ) ->
   Межкадровый консенсус и взвешенная оценка ->
-  Управление шлагбаумом (GateController) и учёт времени на территории (parking_sessions) ->
+  Контроль доступа (SQLite) и учёт времени на территории ->
   Локальный веб-интерфейс 127.0.0.1:5000.
 """
 
@@ -28,7 +28,6 @@ from preprocessing.image_processor import ImageProcessor
 from tracking.vehicle_tracker import VehicleTracker
 from tracking.direction import DirectionDetector
 from access.access_controller import AccessController, AccessDecision
-from access.gate_controller import GateController
 from database.database import Database
 from models import PassageEvent
 from debug_overlay import DebugOverlay
@@ -59,7 +58,6 @@ class VehicleAccessSystem:
         self.direction_detector = DirectionDetector()
         self.db = Database()
         self.access_ctrl = AccessController(self.db)
-        self.gate = GateController()
         self.debug = DebugOverlay(enabled=debug if debug is not None else config.DEBUG_MODE)
         self.headless = headless
 
@@ -102,14 +100,12 @@ class VehicleAccessSystem:
                 }
                 for tid, v in active_tracks
             ]
-            gate_state = self.gate.get_state()
             self.system_state.update({
                 "frame_count": self.frame_count,
                 "detections": len(detections),
                 "lighting": ImageProcessor.analyze_lighting(frame),
                 "line_y": self.direction_detector.line_y if config.DIRECTION_ENABLED else None,
                 "tracked_boxes": tracked_boxes,
-                "gate": gate_state,
             })
             if not active_tracks:
                 self.system_state["status"] = "SEARCHING"
@@ -254,7 +250,7 @@ class VehicleAccessSystem:
 
     def _finalize_passage(self, frame, plate_crop, plate: str, confidence: float,
                           score: float, direction: str, processing_time: float) -> None:
-        """Выполняет проверку доступа, управляет шлагбаумом и сохраняет PassageEvent."""
+        """Выполняет проверку доступа, сохраняет фото и фиксирует PassageEvent в SQLite."""
         img_path, plate_path = self._save_photos(frame, plate_crop, plate)
 
         try:
@@ -298,16 +294,13 @@ class VehicleAccessSystem:
         except Exception as e:
             logger.error(f"Ошибка записи события в SQLite: {e}")
 
-        gate_state = self.gate.get_state()
-        if decision.is_allowed:
-            gate_state = self.gate.trigger_auto_open(plate, decision.reason)
-            if getattr(config, "PARKING_MODE_ENABLED", True):
-                try:
-                    self.db.record_parking_movement(
-                        plate, direction=direction, passage_id=passage_id, timestamp=event.timestamp
-                    )
-                except Exception as e:
-                    logger.error(f"Ошибка учёта времени пребывания: {e}")
+        if decision.is_allowed and getattr(config, "PARKING_MODE_ENABLED", True):
+            try:
+                self.db.record_parking_movement(
+                    plate, direction=direction, passage_id=passage_id, timestamp=event.timestamp
+                )
+            except Exception as e:
+                logger.error(f"Ошибка учёта времени пребывания: {e}")
 
         display_plate = self.normalizer.format_display(plate, plate_type)
         with self._state_lock:
@@ -331,7 +324,6 @@ class VehicleAccessSystem:
             self.system_state["passage_confirmed"] = True
             self.system_state["direction"] = direction
             self.system_state["status"] = "PASSAGE_CONFIRMED"
-            self.system_state["gate"] = gate_state
 
         region = self.validator.get_region_name(plate) or "?"
         logger.info(

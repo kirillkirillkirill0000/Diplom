@@ -18,7 +18,6 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from access.access_controller import AccessController
-from access.gate_controller import GateController
 from database.database import Database
 from detection.plate_detector import PlateDetector
 from filtering.normalizer import PlateNormalizer
@@ -329,15 +328,7 @@ class TestWebRoutesAndAuditUI(unittest.TestCase):
         self.assertEqual(resp_settings.status_code, 200)
         self.assertIn("Метод 3", resp_settings.data.decode("utf-8"))
 
-    def test_gate_and_quick_allow_and_dashboard_state(self):
-        resp_open = self.client.post("/api/gate/open", json={"plate": "1234AB7", "reason": "Скорая"})
-        self.assertEqual(resp_open.status_code, 200)
-        self.assertTrue(resp_open.get_json()["gate"]["is_open"])
-
-        resp_close = self.client.post("/api/gate/close")
-        self.assertEqual(resp_close.status_code, 200)
-        self.assertFalse(resp_close.get_json()["gate"]["is_open"])
-
+    def test_quick_allow_and_dashboard_state(self):
         resp_allow = self.client.post("/api/quick_allow", json={"plate": "E123AB7"})
         self.assertEqual(resp_allow.status_code, 200)
         self.assertTrue(resp_allow.get_json()["ok"])
@@ -346,22 +337,57 @@ class TestWebRoutesAndAuditUI(unittest.TestCase):
         dash = self.client.get("/api/dashboard_state")
         self.assertEqual(dash.status_code, 200)
         data = dash.get_json()
-        self.assertIn("gate", data)
         self.assertIn("active_parking", data)
+        self.assertIn("recent_passages", data)
         self.assertGreaterEqual(len(data["active_parking"]), 1)
 
+    def test_gost_exports_word_pdf_excel_csv(self):
+        import io
+        import docx
+        import openpyxl
+        import pymupdf
 
-class TestGateAndParkingAndConsensus(unittest.TestCase):
-    """Тесты шлагбаума, учёта парковочных сессий и анти-ничьей стабилизатора."""
+        self.test_db.add_passage("1234АВ7", "ALLOWED", "В базе", confidence=92.0, score=86.5, plate_type="PASSENGER")
+        self.test_db.add_passage("Е123АВ7", "DENIED", "Нет в базе", confidence=88.0, score=80.1, plate_type="EV")
+        today = datetime.now().strftime("%Y-%m-%d")
+        qs = f"date_from={today}&date_to={today}"
 
-    def test_gate_auto_close(self):
-        gate = GateController(auto_close_sec=0.1)
-        s1 = gate.trigger_auto_open("1234АВ7", "OK")
-        self.assertTrue(s1["is_open"])
-        time.sleep(0.15)
-        s2 = gate.get_state()
-        self.assertFalse(s2["is_open"])
-        self.assertEqual(s2["status"], GateController.CLOSED)
+        # 1. Word (.docx)
+        r_doc = self.client.get(f"/journal/export_word?{qs}")
+        self.assertEqual(r_doc.status_code, 200)
+        self.assertIn("wordprocessingml", r_doc.content_type)
+        doc_obj = docx.Document(io.BytesIO(r_doc.data))
+        full_text = "\n".join(p.text for p in doc_obj.paragraphs)
+        self.assertIn("ЖУРНАЛ УЧЁТА ПРОЕЗДОВ", full_text)
+        self.assertIn(today, full_text)
+        table_text = "\n".join(c.text for row in doc_obj.tables[0].rows for c in row.cells)
+        self.assertIn("1234АВ7", table_text)
+        self.assertIn("Е123АВ7", table_text)
+
+        # 2. PDF (.pdf)
+        r_pdf = self.client.get(f"/journal/export_pdf?{qs}")
+        self.assertEqual(r_pdf.status_code, 200)
+        self.assertEqual(r_pdf.content_type, "application/pdf")
+        pdf_doc = pymupdf.open("pdf", r_pdf.data)
+        self.assertGreaterEqual(len(pdf_doc), 1)
+        pdf_text = pdf_doc[0].get_text().replace("\xa0", " ")
+        self.assertIn("1234АВ7", pdf_text)
+        self.assertIn("Страница 1 из", pdf_text)
+        pdf_doc.close()
+
+        # 3. Excel (.xlsx)
+        r_xls = self.client.get(f"/journal/export_excel?{qs}")
+        self.assertEqual(r_xls.status_code, 200)
+        self.assertIn("spreadsheetml", r_xls.content_type)
+        wb = openpyxl.load_workbook(io.BytesIO(r_xls.data))
+        ws = wb.active
+        self.assertEqual(ws["A1"].font.name, "Times New Roman")
+        xls_values = [cell.value for row in ws.iter_rows() for cell in row if cell.value]
+        self.assertIn("1234АВ7", xls_values)
+
+
+class TestParkingAndConsensus(unittest.TestCase):
+    """Тесты учёта парковочных сессий и анти-ничьей стабилизатора."""
 
     def test_parking_entry_exit_and_fee(self):
         db = Database(":memory:")

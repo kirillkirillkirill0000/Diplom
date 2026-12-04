@@ -1,45 +1,30 @@
 """
 Локальный веб-интерфейс системы контроля проезда (Блоки 5, 20, 25, 26, 27, 39, 40, 41).
 Flask работает только локально на 127.0.0.1:5000.
-Включает:
-  - Главную панель (видеопоток, последнее распознавание, статистика за день)
-  - Управление реестром ТС (добавление, редактирование, блокировка, удаление)
-  - Журнал проездов (фильтры, фото, ручное редактирование с обязательным аудитом, экспорт CSV/Excel)
-  - Аудит и логи (таблица audit_logs + просмотр system.log)
-  - Настройки и экспериментальное сравнение алгоритмов
 """
 
-import io
-import csv
 import time
 import os
 import logging
-from datetime import datetime
 from flask import Flask, render_template, request, redirect, url_for, Response, jsonify, flash
 import cv2
 import config
 from access.access_controller import AccessController
-from access.gate_controller import GateController
 from database.database import Database
 from experiments import ExperimentComparator
 from filtering.normalizer import PlateNormalizer
 from filtering.validator import PlateValidator
+from web import exporters
 
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__)
+_template_dir = os.path.join(config.RESOURCE_DIR, "web", "templates")
+_static_dir = os.path.join(config.RESOURCE_DIR, "web", "static")
+app = Flask(__name__, template_folder=_template_dir, static_folder=_static_dir)
 app.secret_key = "local-vehicle-access-system-secret"
 db = Database()
 normalizer = PlateNormalizer()
 validator = PlateValidator()
-_fallback_gate = GateController()
-
-
-def _get_gate() -> GateController:
-    system = getattr(app, "_system", None)
-    if system and getattr(system, "gate", None):
-        return system.gate
-    return _fallback_gate
 
 
 def _normalize_search_plate(text: str) -> str:
@@ -57,6 +42,33 @@ def _audit(entity_type: str, entity_id: str, action: str,
         logger.error(f"Ошибка записи аудита в БД: {e}")
     logger.info(
         f"[AUDIT] {action} | {entity_type}#{entity_id} | {field_name}: '{old_val}' -> '{new_val}' | {comment}"
+    )
+
+
+def _extract_journal_filters() -> dict:
+    """Извлекает единый набор фильтров журнала из query-параметров."""
+    plate_raw = request.args.get("plate", "").strip()
+    return {
+        "plate_raw": plate_raw,
+        "plate_query": _normalize_search_plate(plate_raw) if plate_raw else "",
+        "date_from": request.args.get("date_from", "").strip(),
+        "date_to": request.args.get("date_to", "").strip(),
+        "status_filter": request.args.get("status", "").strip(),
+        "direction_filter": request.args.get("direction", "").strip(),
+        "only_edited": request.args.get("only_edited", "") == "1",
+    }
+
+
+def _query_filtered_passages(filters: dict, limit: int = 10000, offset: int = 0) -> list[dict]:
+    return db.get_passages(
+        plate=filters["plate_query"] or None,
+        date_from=filters["date_from"] or None,
+        date_to=filters["date_to"] or None,
+        access_status=filters["status_filter"] or None,
+        direction=filters["direction_filter"] or None,
+        only_edited=filters["only_edited"],
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -78,7 +90,7 @@ def generate_video_stream(system):
 
 @app.route("/")
 def index():
-    """Главная страница КПП."""
+    """Главная страница панели контроля проезда."""
     vehicles = db.get_all_vehicles()
     recent_passages = db.get_passages(limit=8)
     stats = db.get_today_stats()
@@ -93,7 +105,6 @@ def index():
         stats=stats,
         active_parking=active_parking,
         closed_parking=closed_parking,
-        gate=_get_gate().get_state(),
         debug_enabled=debug_enabled,
         plate_type_labels=config.PLATE_TYPE_LABELS,
         parking_enabled=getattr(config, "PARKING_MODE_ENABLED", True),
@@ -125,36 +136,9 @@ def toggle_debug():
     return jsonify({"enabled": False, "error": "Система видеоконтроля не запущена"})
 
 
-@app.route("/api/gate/open", methods=["POST"])
-def gate_manual_open():
-    """Ручное открытие шлагбаума оператором с фиксацией в журнале и аудите."""
-    data = request.get_json(silent=True) or request.form
-    reason = (data.get("reason") or "Открыт оператором вручную").strip()
-    plate = normalizer.full_normalize(data.get("plate") or "") or "РУЧНОЙ"
-    gate_state = _get_gate().manual_open(plate=plate, reason=reason)
-    db.add_passage(
-        plate=plate,
-        access_status="ALLOWED",
-        access_reason=f"Ручной пропуск оператором: {reason}",
-        confidence=100.0,
-        score=100.0,
-        direction="IN",
-    )
-    _audit("gate", plate, "MANUAL_OPEN", "gate_status", "CLOSED", "OPEN_MANUAL", reason)
-    return jsonify({"ok": True, "gate": gate_state})
-
-
-@app.route("/api/gate/close", methods=["POST"])
-def gate_manual_close():
-    """Принудительное закрытие шлагбаума оператором."""
-    gate_state = _get_gate().manual_close()
-    _audit("gate", "barrier", "MANUAL_CLOSE", "gate_status", "OPEN", "CLOSED", "Закрыт оператором")
-    return jsonify({"ok": True, "gate": gate_state})
-
-
 @app.route("/api/quick_allow", methods=["POST"])
 def quick_allow_plate():
-    """Быстрое добавление распознанного номера в базу разрешённых ТС и открытие шлагбаума."""
+    """Быстрое добавление распознанного номера в базу разрешённых ТС."""
     data = request.get_json(silent=True) or request.form
     raw_plate = (data.get("plate") or "").strip()
     plate = normalizer.full_normalize(raw_plate)
@@ -162,16 +146,15 @@ def quick_allow_plate():
     if not validation.is_valid:
         return jsonify({"ok": False, "error": f"Некорректный номер: {raw_plate}"}), 400
 
-    desc = (data.get("description") or "Быстрый пропуск через панель КПП").strip()
+    desc = (data.get("description") or "Добавлено оператором с главной панели").strip()
     added = db.add_vehicle(plate, desc, access_allowed=1)
     if not added:
         db.unblock_vehicle(plate)
 
-    gate_state = _get_gate().trigger_auto_open(plate, "Быстрое разрешение оператором")
     pid = db.add_passage_with_id(
         plate=plate,
         access_status="ALLOWED",
-        access_reason="Добавлено и пропущено оператором КПП",
+        access_reason="Добавлено в список разрешённых оператором",
         confidence=100.0,
         score=100.0,
         direction="IN",
@@ -181,7 +164,7 @@ def quick_allow_plate():
         db.record_parking_movement(plate, direction="IN", passage_id=pid)
 
     _audit("vehicle", plate, "QUICK_ALLOW", "access_allowed", "0", "1", desc)
-    return jsonify({"ok": True, "plate": plate, "gate": gate_state})
+    return jsonify({"ok": True, "plate": plate})
 
 
 @app.route("/parking/checkout/<int:session_id>", methods=["POST"])
@@ -203,10 +186,9 @@ def parking_checkout(session_id):
 
 @app.route("/api/dashboard_state")
 def dashboard_state():
-    """Единый быстрый JSON-снимок состояния КПП для автообновления главной панели."""
+    """Единый быстрый JSON-снимок состояния системы для автообновления главной панели."""
     system = getattr(app, "_system", None)
     stats = db.get_today_stats()
-    gate = _get_gate().get_state()
     recent = db.get_passages(limit=8)
     active_parking = db.get_active_parking_sessions(limit=15)
 
@@ -230,7 +212,6 @@ def dashboard_state():
         "lighting": state.get("lighting", "NORMAL"),
         "candidate_plate": state.get("candidate_plate"),
         "observations": state.get("observations", 0),
-        "gate": gate,
         "today_stats": stats,
         "recent_passages": recent,
         "active_parking": active_parking,
@@ -251,7 +232,6 @@ def latest_result():
             payload["candidate_plate"] = state.get("candidate_plate")
             payload["observations"] = state.get("observations", 0)
             payload["today_stats"] = stats
-            payload["gate"] = _get_gate().get_state()
             return jsonify(payload)
         return jsonify({
             "plate": "-",
@@ -267,7 +247,6 @@ def latest_result():
             "candidate_plate": state.get("candidate_plate"),
             "observations": state.get("observations", 0),
             "today_stats": stats,
-            "gate": _get_gate().get_state(),
         })
     return jsonify({
         "plate": "-",
@@ -281,7 +260,6 @@ def latest_result():
         "system_status": "OFFLINE",
         "lighting": "NORMAL",
         "today_stats": stats,
-        "gate": _get_gate().get_state(),
     })
 
 
@@ -392,18 +370,11 @@ def vehicle_unblock(plate):
     return redirect(url_for("vehicles_list"))
 
 
-# === Журнал проездов и ручная корректировка с аудитом ===
+# === Журнал проездов, ручная правка и выгрузки по ГОСТ ===
 
 @app.route("/journal")
 def journal():
-    plate_raw = request.args.get("plate", "").strip()
-    plate_query = _normalize_search_plate(plate_raw) if plate_raw else ""
-    date_from = request.args.get("date_from", "").strip()
-    date_to = request.args.get("date_to", "").strip()
-    status_filter = request.args.get("status", "").strip()
-    direction_filter = request.args.get("direction", "").strip()
-    only_edited = request.args.get("only_edited", "") == "1"
-
+    f = _extract_journal_filters()
     try:
         page = max(1, int(request.args.get("page", 1)))
     except ValueError:
@@ -411,23 +382,14 @@ def journal():
     per_page = 20
     offset = (page - 1) * per_page
 
-    passages = db.get_passages(
-        plate=plate_query or None,
-        date_from=date_from or None,
-        date_to=date_to or None,
-        access_status=status_filter or None,
-        direction=direction_filter or None,
-        only_edited=only_edited,
-        limit=per_page,
-        offset=offset,
-    )
+    passages = _query_filtered_passages(f, limit=per_page, offset=offset)
     total = db.get_passage_count(
-        plate=plate_query or None,
-        date_from=date_from or None,
-        date_to=date_to or None,
-        access_status=status_filter or None,
-        direction=direction_filter or None,
-        only_edited=only_edited,
+        plate=f["plate_query"] or None,
+        date_from=f["date_from"] or None,
+        date_to=f["date_to"] or None,
+        access_status=f["status_filter"] or None,
+        direction=f["direction_filter"] or None,
+        only_edited=f["only_edited"],
     )
     total_pages = max(1, (total + per_page - 1) // per_page)
 
@@ -437,12 +399,12 @@ def journal():
         page=page,
         total_pages=total_pages,
         total=total,
-        plate=plate_raw,
-        date_from=date_from,
-        date_to=date_to,
-        status_filter=status_filter,
-        direction_filter=direction_filter,
-        only_edited=only_edited,
+        plate=f["plate_raw"],
+        date_from=f["date_from"],
+        date_to=f["date_to"],
+        status_filter=f["status_filter"],
+        direction_filter=f["direction_filter"],
+        only_edited=f["only_edited"],
         plate_type_labels=config.PLATE_TYPE_LABELS,
     )
 
@@ -526,41 +488,12 @@ def passage_plate_photo(passage_id):
 
 @app.route("/journal/export")
 def journal_export():
-    plate_raw = request.args.get("plate", "").strip()
-    plate_query = _normalize_search_plate(plate_raw) if plate_raw else ""
-    date_from = request.args.get("date_from", "").strip()
-    date_to = request.args.get("date_to", "").strip()
-    status_filter = request.args.get("status", "").strip()
-    direction_filter = request.args.get("direction", "").strip()
-    only_edited = request.args.get("only_edited", "") == "1"
-
-    passages = db.get_passages(
-        plate=plate_query or None,
-        date_from=date_from or None,
-        date_to=date_to or None,
-        access_status=status_filter or None,
-        direction=direction_filter or None,
-        only_edited=only_edited,
-        limit=10000,
-    )
-
-    output = io.StringIO()
-    output.write("\ufeff")
-    writer = csv.writer(output, delimiter=";")
-    writer.writerow(["ID", "Номер", "Тип ТС", "Статус", "Причина", "Уверенность (%)",
-                     "Оценка", "Направление", "Исправлен вручную", "Исходный номер", "Время"])
-    for p in passages:
-        writer.writerow([
-            p["id"], p["plate"], p.get("plate_type") or "", p["access_status"],
-            p["access_reason"], p["confidence"], p["score"], p["direction"],
-            "Да" if p.get("is_edited") else "Нет",
-            p.get("original_plate") or "",
-            p["created_at"],
-        ])
-
-    filename = f"passages_{datetime.now().strftime('%Y-%m-%d')}.csv"
+    f = _extract_journal_filters()
+    passages = _query_filtered_passages(f)
+    data = exporters.export_csv(passages)
+    filename = exporters.build_export_filename("csv", f["date_from"], f["date_to"])
     return Response(
-        output.getvalue().encode("utf-8"),
+        data,
         mimetype="text/csv; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
@@ -568,79 +501,52 @@ def journal_export():
 
 @app.route("/journal/export_excel")
 def journal_export_excel():
-    """Экспорт журнала в Excel."""
-    plate_raw = request.args.get("plate", "").strip()
-    plate_query = _normalize_search_plate(plate_raw) if plate_raw else ""
-    date_from = request.args.get("date_from", "").strip()
-    date_to = request.args.get("date_to", "").strip()
-    status_filter = request.args.get("status", "").strip()
-    direction_filter = request.args.get("direction", "").strip()
-    only_edited = request.args.get("only_edited", "") == "1"
-
-    passages = db.get_passages(
-        plate=plate_query or None,
-        date_from=date_from or None,
-        date_to=date_to or None,
-        access_status=status_filter or None,
-        direction=direction_filter or None,
-        only_edited=only_edited,
-        limit=10000,
+    f = _extract_journal_filters()
+    passages = _query_filtered_passages(f)
+    data = exporters.export_excel(
+        passages, plate=f["plate_raw"], date_from=f["date_from"],
+        date_to=f["date_to"], status=f["status_filter"],
+        direction=f["direction_filter"], only_edited=f["only_edited"],
     )
-
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Журнал проездов"
-
-    headers = ["ID", "Номер", "Тип ТС", "Статус", "Причина", "Уверенность (%)",
-               "Оценка", "Направление", "Изменён", "Исходный номер", "Время"]
-    header_font = Font(bold=True, color="FFFFFF")
-    header_fill = PatternFill(start_color="1A1A2E", end_color="1A1A2E", fill_type="solid")
-    thin_border = Border(
-        left=Side(style="thin"), right=Side(style="thin"),
-        top=Side(style="thin"), bottom=Side(style="thin")
-    )
-
-    for col, header in enumerate(headers, 1):
-        cell = ws.cell(row=1, column=col, value=header)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.alignment = Alignment(horizontal="center")
-        cell.border = thin_border
-
-    allowed_fill = PatternFill(start_color="DCFCDC", end_color="DCFCDC", fill_type="solid")
-    denied_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
-
-    for row_idx, p in enumerate(passages, 2):
-        values = [
-            p["id"], p["plate"], p.get("plate_type") or "", p["access_status"],
-            p["access_reason"], p["confidence"], p["score"], p["direction"],
-            "Да" if p.get("is_edited") else "Нет",
-            p.get("original_plate") or "",
-            p["created_at"],
-        ]
-        fill = allowed_fill if p["access_status"] == "ALLOWED" else denied_fill
-        for col_idx, val in enumerate(values, 1):
-            cell = ws.cell(row=row_idx, column=col_idx, value=val)
-            cell.border = thin_border
-            if col_idx == 4:
-                cell.fill = fill
-
-    for col_letter, width in [("A", 6), ("B", 14), ("C", 14), ("D", 20), ("E", 36),
-                              ("F", 15), ("G", 10), ("H", 13), ("I", 10), ("J", 14), ("K", 21)]:
-        ws.column_dimensions[col_letter].width = width
-
-    output = io.BytesIO()
-    wb.save(output)
-    output.seek(0)
-
-    timestamp = datetime.now().strftime("%Y-%m-%d")
+    filename = exporters.build_export_filename("xlsx", f["date_from"], f["date_to"])
     return Response(
-        output.getvalue(),
+        data,
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=passages_{timestamp}.xlsx"},
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@app.route("/journal/export_word")
+def journal_export_word():
+    f = _extract_journal_filters()
+    passages = _query_filtered_passages(f)
+    data = exporters.export_word(
+        passages, plate=f["plate_raw"], date_from=f["date_from"],
+        date_to=f["date_to"], status=f["status_filter"],
+        direction=f["direction_filter"], only_edited=f["only_edited"],
+    )
+    filename = exporters.build_export_filename("docx", f["date_from"], f["date_to"])
+    return Response(
+        data,
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@app.route("/journal/export_pdf")
+def journal_export_pdf():
+    f = _extract_journal_filters()
+    passages = _query_filtered_passages(f)
+    data = exporters.export_pdf(
+        passages, plate=f["plate_raw"], date_from=f["date_from"],
+        date_to=f["date_to"], status=f["status_filter"],
+        direction=f["direction_filter"], only_edited=f["only_edited"],
+    )
+    filename = exporters.build_export_filename("pdf", f["date_from"], f["date_to"])
+    return Response(
+        data,
+        mimetype="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
 
 
@@ -683,7 +589,6 @@ def settings_view():
             parking_enabled = request.form.get("parking_mode_enabled") == "1"
             free_min = max(0, int(request.form.get("parking_free_minutes", config.PARKING_FREE_MINUTES)))
             hourly_rate = max(0.0, float(request.form.get("parking_hourly_rate_byn", config.PARKING_HOURLY_RATE_BYN)))
-            gate_close_sec = max(1.0, float(request.form.get("gate_auto_close_sec", config.GATE_AUTO_CLOSE_SEC)))
 
             old_summary = (
                 f"count={config.MIN_CONFIRMATION_COUNT}, score={config.MIN_SCORE}, "
@@ -697,13 +602,10 @@ def settings_view():
             config.PARKING_MODE_ENABLED = parking_enabled
             config.PARKING_FREE_MINUTES = free_min
             config.PARKING_HOURLY_RATE_BYN = hourly_rate
-            config.GATE_AUTO_CLOSE_SEC = gate_close_sec
 
             if system:
                 system.stabilizer.min_count = min_count
                 system.stabilizer.min_score = min_score
-                system.gate.auto_close_sec = gate_close_sec
-            _fallback_gate.auto_close_sec = gate_close_sec
 
             new_summary = (
                 f"count={min_count}, score={min_score}, cooldown={cooldown}, "
@@ -716,14 +618,12 @@ def settings_view():
             flash(f"Ошибка параметров: {e}", "error")
         return redirect(url_for("settings_view"))
 
-    # Доступные локальные видеофайлы
     videos = []
     if os.path.isdir(config.VIDEOS_DIR):
         for fname in sorted(os.listdir(config.VIDEOS_DIR)):
             if fname.lower().endswith((".mp4", ".avi", ".mkv", ".mov")):
                 videos.append(fname)
 
-    # Демонстрационное сравнение трёх методов (Блок 34)
     sample_frames = [
         [("1234AB-7", 82), ("1234A87", 74)],
         [("1234 AB7", 89), ("1234AB1", 61)],

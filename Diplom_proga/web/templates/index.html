@@ -3,27 +3,12 @@
 
 {% block content %}
 <div class="page-header">
-    <h1>Панель оператора КПП</h1>
+    <h1>Панель контроля проезда ТС</h1>
     <div class="header-actions">
         <button type="button" class="btn btn-sm" id="soundToggleBtn" onclick="toggleSound()">Звук: ВЫКЛ</button>
         <button type="button" class="btn btn-sm" id="toggleDebugBtn" onclick="toggleDebug()">
             Отладка: {{ 'ВКЛ' if debug_enabled else 'ВЫКЛ' }}
         </button>
-    </div>
-</div>
-
-<!-- Виртуальный шлагбаум + суточные KPI -->
-<div class="gate-bar {% if gate.is_open %}gate-open{% else %}gate-closed{% endif %}" id="gateBar">
-    <div class="gate-info">
-        <span class="gate-dot"></span>
-        <div>
-            <div class="gate-title" id="gateLabel">ШЛАГБАУМ: {{ gate.label }}</div>
-            <div class="gate-sub" id="gateReason">{{ gate.reason }}{% if gate.is_open %} (закрытие через {{ gate.remaining_sec }} с){% endif %}</div>
-        </div>
-    </div>
-    <div class="gate-controls">
-        <button type="button" class="btn btn-success btn-sm" onclick="manualGateOpen()">Открыть шлагбаум вручную</button>
-        <button type="button" class="btn btn-danger btn-sm" onclick="manualGateClose()">Закрыть</button>
     </div>
 </div>
 
@@ -71,7 +56,7 @@
             </div>
             <div id="quickAllowWrap" style="display:none; margin-top: 1rem;">
                 <button type="button" class="btn btn-primary btn-sm" onclick="quickAllowLatest()">
-                    + Добавить номер в базу и пропустить
+                    + Добавить номер в базу разрешённых
                 </button>
             </div>
             <p class="result-pipeline" id="pipelineState">Состояние: IDLE</p>
@@ -200,45 +185,14 @@ function toggleDebug() {
         .catch(() => {});
 }
 
-function renderGate(gate) {
-    if (!gate) return;
-    const bar = document.getElementById('gateBar');
-    bar.className = 'gate-bar ' + (gate.is_open ? 'gate-open' : 'gate-closed');
-    document.getElementById('gateLabel').textContent = 'ШЛАГБАУМ: ' + gate.label;
-    let sub = gate.reason || '';
-    if (gate.is_open) sub += ` (закрытие через ${gate.remaining_sec} с)`;
-    document.getElementById('gateReason').textContent = sub;
-}
-
-function manualGateOpen() {
-    const reason = prompt('Причина ручного открытия шлагбаума:', 'Служебный пропуск / гость по звонку');
-    if (reason === null) return;
-    fetch('/api/gate/open', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plate: lastLatestPlate || '', reason })
-    }).then(r => r.json()).then(d => {
-        if (d.gate) renderGate(d.gate);
-        refreshDashboard();
-    }).catch(() => {});
-}
-
-function manualGateClose() {
-    fetch('/api/gate/close', { method: 'POST' })
-        .then(r => r.json())
-        .then(d => { if (d.gate) renderGate(d.gate); })
-        .catch(() => {});
-}
-
 function quickAllowLatest() {
     if (!lastLatestPlate) return;
     fetch('/api/quick_allow', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plate: lastLatestPlate, description: 'Добавлен с панели КПП' })
+        body: JSON.stringify({ plate: lastLatestPlate, description: 'Добавлено с панели оператора' })
     }).then(r => r.json()).then(d => {
         if (d.ok) {
-            if (d.gate) renderGate(d.gate);
             refreshDashboard();
         } else {
             alert(d.error || 'Не удалось добавить номер');
@@ -256,7 +210,6 @@ function refreshDashboard() {
     fetch('/api/dashboard_state')
         .then(r => r.json())
         .then(data => {
-            renderGate(data.gate);
             if (data.today_stats) {
                 document.getElementById('statTotal').textContent = data.today_stats.total;
                 document.getElementById('statAllowed').textContent = data.today_stats.allowed;
@@ -311,7 +264,6 @@ function refreshDashboard() {
                     (res.access_status === 'DENIED') ? 'block' : 'none';
             }
 
-            // Живое обновление таблицы последних проездов
             if (Array.isArray(data.recent_passages)) {
                 const tbody = document.getElementById('recentPassagesBody');
                 tbody.innerHTML = data.recent_passages.map(p => {
@@ -328,7 +280,6 @@ function refreshDashboard() {
                 }).join('');
             }
 
-            // Живое обновление списка ТС на территории
             if (Array.isArray(data.active_parking)) {
                 document.getElementById('parkingCount').textContent = data.active_parking.length;
                 const pbody = document.getElementById('activeParkingBody');

@@ -103,13 +103,6 @@ class DebugOverlay:
             lcolor = (0, 200, 255) if lighting != "NORMAL" else white
             self._put_text(frame, f"Lighting: {lighting}", 10, y, lcolor); y += lh
 
-        gate = system_state.get("gate")
-        if gate:
-            g_open = gate.get("is_open", False)
-            gcolor = (0, 255, 0) if g_open else (0, 140, 255)
-            gtext = f"Gate: {gate.get('label', 'CLOSED')}"
-            self._put_text(frame, gtext, 10, y, gcolor); y += lh
-
         access = system_state.get("access")
         if access is not None:
             acolor = (0, 255, 0) if access else (0, 0, 255)

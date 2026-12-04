@@ -4,8 +4,15 @@
 """
 
 import os
+import sys
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Поддержка запуска как из исходников, так и из собранного .exe (PyInstaller)
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+    RESOURCE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    RESOURCE_DIR = BASE_DIR
 
 # ===== Видеоисточник =====
 # Режим: "CAMERA" — USB-камера / встроенная камера ноутбука, "VIDEO_FILE" — видеофайл
@@ -142,8 +149,7 @@ MAX_RECOGNITION_WAIT_SEC = 8.0
 # ===== Защита от дублирования (Блок 17) =====
 DUPLICATE_COOLDOWN_SEC = 10.0  # Блокировка повторного события на 10 секунд
 
-# ===== Режим КПП и платной парковки =====
-GATE_AUTO_CLOSE_SEC = 5.0        # Автоматическое закрытие шлагбаума через N секунд
+# ===== Режим КПП и учёт времени пребывания =====
 PARKING_MODE_ENABLED = True      # Учёт времени пребывания ТС на территории
 PARKING_FREE_MINUTES = 15        # Бесплатный период (минуты)
 PARKING_HOURLY_RATE_BYN = 2.0    # Тариф парковки (BYN / час после льготного периода)

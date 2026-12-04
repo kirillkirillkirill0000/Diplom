@@ -4,22 +4,30 @@
 {% block content %}
 <div class="page-header">
     <h1>Журнал проездов ({{ total }})</h1>
-    <div>
-        <a href="{{ url_for('journal_export', plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
-           class="btn btn-success btn-sm">Экспорт CSV</a>
+    <div class="export-bar">
+        <span class="sub-note">Выгрузка (ГОСТ):</span>
+        <a href="{{ url_for('journal_export_word', plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
+           class="btn btn-primary btn-sm">Word (.docx)</a>
+        <a href="{{ url_for('journal_export_pdf', plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
+           class="btn btn-danger btn-sm">PDF (.pdf)</a>
         <a href="{{ url_for('journal_export_excel', plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
-           class="btn btn-success btn-sm">Экспорт Excel</a>
+           class="btn btn-success btn-sm">Таблица Excel (.xlsx)</a>
+        <a href="{{ url_for('journal_export', plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
+           class="btn btn-sm">CSV (.csv)</a>
     </div>
 </div>
 
 <div class="card">
     <div class="quick-filters">
-        <span class="sub-note">Быстрые фильтры:</span>
-        <button type="button" class="btn btn-sm" onclick="filterToday()">Сегодня</button>
-        <a href="{{ url_for('journal', status='ALLOWED') }}" class="btn btn-sm">Допущенные</a>
-        <a href="{{ url_for('journal', status='DENIED') }}" class="btn btn-sm">Запрещённые</a>
-        <a href="{{ url_for('journal', status='RECOGNITION_UNCERTAIN') }}" class="btn btn-sm">Не распознанные</a>
-        <a href="{{ url_for('journal', only_edited='1') }}" class="btn btn-sm">Правленные вручную</a>
+        <span class="sub-note">Период и фильтры:</span>
+        <button type="button" class="btn btn-sm" onclick="filterDays(0)">Сегодня</button>
+        <button type="button" class="btn btn-sm" onclick="filterDays(7)">За 7 дней</button>
+        <button type="button" class="btn btn-sm" onclick="filterDays(30)">За 30 дней</button>
+        <a href="{{ url_for('journal') }}" class="btn btn-sm">За всё время</a>
+        <a href="{{ url_for('journal', status='ALLOWED', date_from=date_from, date_to=date_to) }}" class="btn btn-sm">Допущенные</a>
+        <a href="{{ url_for('journal', status='DENIED', date_from=date_from, date_to=date_to) }}" class="btn btn-sm">Запрещённые</a>
+        <a href="{{ url_for('journal', status='RECOGNITION_UNCERTAIN', date_from=date_from, date_to=date_to) }}" class="btn btn-sm">Не распознанные</a>
+        <a href="{{ url_for('journal', only_edited='1', date_from=date_from, date_to=date_to) }}" class="btn btn-sm">Правленные вручную</a>
     </div>
 
     <form method="GET" class="filter-form" id="journalFilterForm">
@@ -62,7 +70,7 @@
                 </label>
             </div>
             <div class="form-group filter-buttons">
-                <button type="submit" class="btn btn-primary">Найти</button>
+                <button type="submit" class="btn btn-primary">Применить</button>
                 <a href="{{ url_for('journal') }}" class="btn">Сбросить</a>
             </div>
         </div>
@@ -183,10 +191,13 @@ function closePhoto() {
 document.addEventListener('keydown', e => {
     if (e.key === 'Escape') closePhoto();
 });
-function filterToday() {
-    const today = new Date().toISOString().slice(0, 10);
-    document.getElementById('date_from').value = today;
-    document.getElementById('date_to').value = today;
+function filterDays(daysBack) {
+    const end = new Date();
+    const start = new Date();
+    start.setDate(end.getDate() - daysBack);
+    const fmt = d => d.toISOString().slice(0, 10);
+    document.getElementById('date_from').value = fmt(start);
+    document.getElementById('date_to').value = fmt(end);
     document.getElementById('journalFilterForm').submit();
 }
 </script>
