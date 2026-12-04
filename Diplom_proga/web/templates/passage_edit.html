@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}Корректировка проезда #{{ passage.id }}{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Ручная корректировка проезда #{{ passage.id }}</h1>
+    <a href="{{ url_for('journal') }}" class="btn">← Назад в журнал</a>
+</div>
+
+<div class="grid-2">
+    <div class="card">
+        <h2>Фотографии события</h2>
+        {% if passage.image_path %}
+            <p><strong>Общий кадр:</strong></p>
+            <img src="{{ url_for('passage_photo', passage_id=passage.id) }}" alt="Кадр" class="preview-img">
+        {% endif %}
+        {% if passage.plate_image_path %}
+            <p style="margin-top: 1rem;"><strong>Вырезанный номер:</strong></p>
+            <img src="{{ url_for('passage_plate_photo', passage_id=passage.id) }}" alt="Номер" class="preview-plate-img">
+        {% endif %}
+        <div class="sub-note" style="margin-top: 1rem;">
+            Время фиксации: {{ passage.created_at }} |
+            Исходный OCR: <strong>{{ passage.original_plate or passage.plate }}</strong> |
+            Confidence: {{ "%.1f%%"|format(passage.confidence or 0) }} |
+            Score: {{ "%.1f"|format(passage.score or 0) }}
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Параметры события (с фиксацией в аудите)</h2>
+        <form method="POST" class="form">
+            <div class="form-group">
+                <label for="plate">Государственный номер</label>
+                <input type="text" id="plate" name="plate" required value="{{ passage.plate }}" class="input">
+            </div>
+
+            <div class="form-group">
+                <label>
+                    <input type="checkbox" name="recalc_access" value="1" checked>
+                    Пересчитать решение о доступе автоматически по базе ТС
+                </label>
+            </div>
+
+            <div class="form-group">
+                <label for="access_status">Статус доступа (если без пересчёта)</label>
+                <select id="access_status" name="access_status" class="input">
+                    <option value="ALLOWED" {% if passage.access_status == 'ALLOWED' %}selected{% endif %}>ALLOWED (Допущен)</option>
+                    <option value="DENIED" {% if passage.access_status == 'DENIED' %}selected{% endif %}>DENIED (Запрещён)</option>
+                    <option value="RECOGNITION_UNCERTAIN" {% if passage.access_status == 'RECOGNITION_UNCERTAIN' %}selected{% endif %}>RECOGNITION_UNCERTAIN</option>
+                </select>
+            </div>
+
+            <div class="form-group">
+                <label for="access_reason">Причина решения (если без пересчёта)</label>
+                <input type="text" id="access_reason" name="access_reason"
+                       value="{{ passage.access_reason or '' }}" class="input">
+            </div>
+
+            <div class="form-group">
+                <label for="direction">Направление</label>
+                <select id="direction" name="direction" class="input">
+                    <option value="IN" {% if passage.direction == 'IN' %}selected{% endif %}>IN (Въезд)</option>
+                    <option value="OUT" {% if passage.direction == 'OUT' %}selected{% endif %}>OUT (Выезд)</option>
+                    <option value="UNKNOWN" {% if passage.direction == 'UNKNOWN' %}selected{% endif %}>UNKNOWN</option>
+                </select>
+            </div>
+
+            <div class="form-group">
+                <label for="comment">Причина корректировки (обязательно для аудита) *</label>
+                <textarea id="comment" name="comment" rows="2" required
+                          placeholder="Например: Номер был загрязнён, визуально на фото 1234АВ7"
+                          class="input"></textarea>
+            </div>
+
+            <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Сохранить изменения</button>
+                <a href="{{ url_for('journal') }}" class="btn">Отмена</a>
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="card">
+    <h2>История изменений этой записи (журнал аудита)</h2>
+    {% if history %}
+    <div class="table-scroll">
+        <table>
+            <thead>
+                <tr>
+                    <th>Время</th>
+                    <th>Действие</th>
+                    <th>Поле</th>
+                    <th>Было</th>
+                    <th>Стало</th>
+                    <th>Комментарий оператора</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for h in history %}
+                <tr>
+                    <td>{{ h.created_at }}</td>
+                    <td><span class="badge badge-warning">{{ h.action }}</span></td>
+                    <td>{{ h.field_name }}</td>
+                    <td class="plate-text">{{ h.old_value }}</td>
+                    <td class="plate-text">{{ h.new_value }}</td>
+                    <td>{{ h.comment }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p class="sub-note">Эта запись ещё не редактировалась вручную.</p>
+    {% endif %}
+</div>
+{% endblock %}

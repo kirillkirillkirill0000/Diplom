@@ -42,24 +42,35 @@ class PlateDetector:
         self.max_height = max_height or config.PLATE_MAX_HEIGHT
         self.min_aspect = min_aspect or config.PLATE_MIN_ASPECT_RATIO
         self.max_aspect = max_aspect or config.PLATE_MAX_ASPECT_RATIO
+        self.two_line_min_aspect = getattr(config, "PLATE_TWO_LINE_MIN_ASPECT", 1.3)
 
     def detect(self, frame) -> list[tuple[int, int, int, int]]:
         """
-        Обнаруживает номерные знаки на кадре.
+        Обнаруживает номерные знаки на кадре (включая электромобили с зелёным шрифтом,
+        жёлтые номера такси и двухстрочные номера грузовиков/автобусов/прицепов).
         Возвращает список (x, y, w, h), отсортированных по релевантности.
         """
         if frame is None or frame.size == 0:
             return []
 
         h_frame, w_frame = frame.shape[:2]
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if len(frame.shape) == 3 else frame
+        if len(frame.shape) == 3:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            # min(B, G, R) усиливает зелёный (электромобили) и красный шрифт на белом фоне,
+            # а обычный gray отлично сохраняет контраст жёлтых номеров такси
+            min_chan = np.min(frame, axis=2)
+        else:
+            gray = frame
+            min_chan = frame
 
         raw_candidates: list[tuple[int, int, int, int]] = []
         raw_candidates.extend(self._detect_blackhat_sobel(gray, w_frame))
+        if len(frame.shape) == 3:
+            raw_candidates.extend(self._detect_blackhat_sobel(min_chan, w_frame))
         raw_candidates.extend(self._detect_contours(gray))
         raw_candidates.extend(self._detect_white_regions(gray))
 
-        return self._filter_rank_nms(raw_candidates, gray, w_frame, h_frame)[:3]
+        return self._filter_rank_nms(raw_candidates, gray, min_chan, w_frame, h_frame)[:3]
 
     def _detect_blackhat_sobel(self, gray: np.ndarray, w_frame: int) -> list[tuple[int, int, int, int]]:
         """Метод 1: Blackhat + Sobel-X для выделения текстуры символов номера."""
@@ -155,7 +166,13 @@ class PlateDetector:
             return 0.0
 
         aspect = w / h
-        aspect_score = max(0.0, 1.0 - abs(aspect - 4.6) / 2.8)
+        if aspect >= self.min_aspect:
+            aspect_score = max(0.0, 1.0 - abs(aspect - 4.6) / 2.8)
+        else:
+            # Двухстрочные номера (грузовые, автобусы, прицепы) имеют aspect ~1.4-2.0
+            if std_val < 24.0 or edge_energy < 15.0:
+                return 0.0
+            aspect_score = max(0.0, 0.75 - abs(aspect - 1.65) / 1.2)
         contrast_score = min(1.0, std_val / 65.0)
         edge_score = min(1.0, edge_energy / 45.0)
         trans_score = min(1.0, transitions / 18.0)
@@ -173,7 +190,8 @@ class PlateDetector:
         )
 
     def _filter_rank_nms(self, candidates: list[tuple[int, int, int, int]],
-                         gray: np.ndarray, w_frame: int, h_frame: int) -> list[tuple[int, int, int, int]]:
+                         gray: np.ndarray, min_chan: np.ndarray,
+                         w_frame: int, h_frame: int) -> list[tuple[int, int, int, int]]:
         """Фильтрация по размерам/структуре, ранжирование и NMS-дедупликация."""
         min_w, max_w, min_h, max_h = self._effective_limits(w_frame, h_frame)
         seen: set[tuple[int, int, int, int]] = set()
@@ -195,10 +213,12 @@ class PlateDetector:
             if not (min_w <= w <= max_w and min_h <= h <= max_h):
                 continue
             aspect = w / h
-            if not (self.min_aspect <= aspect <= self.max_aspect):
+            if not (self.two_line_min_aspect <= aspect <= self.max_aspect):
                 continue
 
             score = self._score_plate_candidate(gray, x, y, w, h, w_frame, h_frame)
+            if min_chan is not gray:
+                score = max(score, self._score_plate_candidate(min_chan, x, y, w, h, w_frame, h_frame))
             if score > 0.25:
                 scored.append((x, y, w, h, score))
 
@@ -329,8 +349,9 @@ class PlateDetector:
             return crop
 
         ch, cw = crop.shape[:2]
+        is_single_line = (cw / max(ch, 1)) >= 2.2
         should_trim = (
-            (self._has_by_flag(crop) or (cw / max(ch, 1) > 3.7))
+            is_single_line and (self._has_by_flag(crop) or (cw / max(ch, 1) > 3.7))
             if trim_by is None else bool(trim_by)
         )
         if should_trim:

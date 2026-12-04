@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Аудит и системные логи{% endblock %}
+
+{% block content %}
+<h1>Аудит действий и системные логи</h1>
+
+<div class="card">
+    <form method="GET" class="filter-form">
+        <div class="filter-row">
+            <div class="form-group">
+                <label for="entity_type">Тип объекта</label>
+                <select id="entity_type" name="entity_type" class="input">
+                    <option value="">Все</option>
+                    <option value="passage" {% if entity_type == 'passage' %}selected{% endif %}>Проезды (ручные правки)</option>
+                    <option value="vehicle" {% if entity_type == 'vehicle' %}selected{% endif %}>База ТС</option>
+                    <option value="system" {% if entity_type == 'system' %}selected{% endif %}>Настройки системы</option>
+                </select>
+            </div>
+            <div class="form-group filter-buttons">
+                <button type="submit" class="btn btn-primary">Фильтровать</button>
+                <a href="{{ url_for('audit_view') }}" class="btn">Сбросить</a>
+            </div>
+        </div>
+    </form>
+</div>
+
+<div class="card">
+    <h2>Журнал аудита (SQLite: audit_logs)</h2>
+    <div class="table-scroll">
+        <table>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Время</th>
+                    <th>Объект</th>
+                    <th>Действие</th>
+                    <th>Поле</th>
+                    <th>Было</th>
+                    <th>Стало</th>
+                    <th>Комментарий</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for log in logs %}
+                <tr>
+                    <td>{{ log.id }}</td>
+                    <td>{{ log.created_at }}</td>
+                    <td>{{ log.entity_type }} #{{ log.entity_id }}</td>
+                    <td><span class="badge badge-warning">{{ log.action }}</span></td>
+                    <td>{{ log.field_name }}</td>
+                    <td>{{ log.old_value }}</td>
+                    <td><strong>{{ log.new_value }}</strong></td>
+                    <td>{{ log.comment }}</td>
+                </tr>
+                {% endfor %}
+                {% if not logs %}
+                <tr><td colspan="8">Записей аудита пока нет.</td></tr>
+                {% endif %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="card">
+    <h2>Системный журнал (system.log — последние 150 строк)</h2>
+    <pre class="log-box">{% for line in system_log_lines %}{{ line }}{% endfor %}</pre>
+</div>
+{% endblock %}

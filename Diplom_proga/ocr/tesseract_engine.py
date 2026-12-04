@@ -50,13 +50,13 @@ class TesseractEngine:
         # в PlateNormalizer и PlateValidator.
         return f"--oem {self.oem} --psm {psm or self.psm}"
 
-    def recognize_single(self, image, strategy_name="raw", frame_id=0, bbox=None) -> OCRResult:
+    def recognize_single(self, image, strategy_name="raw", frame_id=0, bbox=None, psm=None) -> OCRResult:
         """
         Одна попытка распознавания через Tesseract.
         Возвращает OCRResult.
         """
         start = time.time()
-        config_str = self._build_tesseract_config()
+        config_str = self._build_tesseract_config(psm=psm)
         try:
             data = pytesseract.image_to_data(
                 image, lang=self.lang, config=config_str,
@@ -121,22 +121,26 @@ class TesseractEngine:
         if plate_image is None or plate_image.size == 0:
             return []
 
+        h, w = plate_image.shape[:2]
+        is_two_line = (w / max(h, 1)) < 2.2
+        psm_mode = 6 if is_two_line else None
+
         results: list[OCRResult] = []
         raw_gray = self.processor.to_grayscale(plate_image)
         raw_ready = self.processor.add_white_border(self.processor.resize_for_ocr(raw_gray))
-        res_raw = self.recognize_single(raw_ready, "raw", frame_id, bbox)
+        res_raw = self.recognize_single(raw_ready, "raw", frame_id, bbox, psm=psm_mode)
         if res_raw.is_valid:
             results.append(res_raw)
 
         any_text = bool(res_raw.text)
-        for idx, (name, preprocess_fn) in enumerate(self.processor.get_preprocessing_strategies()):
-            # Если первые 2 попытки (raw + otsu) вообще не нашли текста —
-            # пробуем только adaptive и прекращаем (ускорение на фоновых объектах)
+        for idx, (name, preprocess_fn) in enumerate(self.processor.get_preprocessing_strategies(plate_image)):
+            # Если первые 2 попытки (raw + первая стратегия) вообще не нашли текста —
+            # пробуем ещё одну и прекращаем (ускорение на фоновых объектах)
             if idx >= 2 and not any_text:
                 break
             try:
                 processed = preprocess_fn(plate_image)
-                res = self.recognize_single(processed, name, frame_id, bbox)
+                res = self.recognize_single(processed, name, frame_id, bbox, psm=psm_mode)
                 if res.text:
                     any_text = True
                 if res.is_valid:

@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Настройки и эксперименты{% endblock %}
+
+{% block content %}
+<h1>Настройки системы и сравнение алгоритмов</h1>
+
+<div class="grid-2">
+    <div class="card">
+        <h2>Параметры алгоритма фильтрации</h2>
+        <form method="POST" class="form">
+            <div class="form-group">
+                <label for="min_confirmation_count">Минимум подтверждений (MIN_CONFIRMATION_COUNT)</label>
+                <input type="number" min="1" max="20" id="min_confirmation_count"
+                       name="min_confirmation_count" value="{{ config.MIN_CONFIRMATION_COUNT }}" class="input">
+            </div>
+            <div class="form-group">
+                <label for="min_score">Минимальный итоговый score (0–100)</label>
+                <input type="number" step="1" min="0" max="100" id="min_score"
+                       name="min_score" value="{{ config.MIN_SCORE }}" class="input">
+            </div>
+            <div class="form-group">
+                <label for="duplicate_cooldown_sec">Блокировка дублей (сек)</label>
+                <input type="number" step="0.5" min="1" max="300" id="duplicate_cooldown_sec"
+                       name="duplicate_cooldown_sec" value="{{ config.DUPLICATE_COOLDOWN_SEC }}" class="input">
+            </div>
+            <div class="form-group">
+                <label>
+                    <input type="checkbox" name="direction_enabled" value="1"
+                           {% if config.DIRECTION_ENABLED %}checked{% endif %}>
+                    Определение направления (ВЪЕЗД / ВЫЕЗД)
+                </label>
+            </div>
+            <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Применить настройки</button>
+            </div>
+        </form>
+    </div>
+
+    <div class="card">
+        <h2>Конфигурация источника видео и OCR</h2>
+        <table>
+            <tbody>
+                <tr><th>Режим источника</th><td>{{ config.VIDEO_SOURCE_MODE }}</td></tr>
+                <tr><th>Индекс USB-камеры</th><td>{{ config.CAMERA_INDEX }} ({{ config.CAMERA_WIDTH }}x{{ config.CAMERA_HEIGHT }} @ {{ config.CAMERA_FPS }} FPS)</td></tr>
+                <tr><th>OCR движок</th><td>Tesseract ({{ config.TESSERACT_LANG }}, PSM {{ config.TESSERACT_PSM }}, OEM {{ config.TESSERACT_OEM }})</td></tr>
+                <tr><th>Веса оценки гипотезы</th><td>F={{ config.W_FREQUENCY }}, C={{ config.W_CONFIDENCE }}, V={{ config.W_STABILITY }}, Q={{ config.W_QUALITY }}</td></tr>
+                <tr><th>Окно стабилизации</th><td>{{ config.STABILIZATION_WINDOW_SEC }} сек</td></tr>
+                <tr><th>Статус видеопотока</th><td>{{ 'АКТИВЕН' if system_running else 'ОСТАНОВЛЕН' }}</td></tr>
+            </tbody>
+        </table>
+        {% if videos %}
+        <p class="sub-note" style="margin-top: 1rem;">
+            Доступные видеофайлы в <code>data/videos/</code>: {{ videos|join(', ') }}
+        </p>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card">
+    <h2>Экспериментальное сравнение подходов (Блок 34)</h2>
+    <p class="sub-note" style="margin-bottom: 1rem;">
+        Сравнение на тестовом сценарии с типичными OCR-ошибками (латиница, префикс BY, 8↔B, 7↔1, I↔1, недопустимые символы):
+    </p>
+    <div class="table-scroll">
+        <table>
+            <thead>
+                <tr>
+                    <th>Метод</th>
+                    <th>Всего OCR</th>
+                    <th>Уникальных номеров</th>
+                    <th>Ложных номеров</th>
+                    <th>Дублей событий</th>
+                    <th>Верных ТС</th>
+                    <th>Ошибок доступа</th>
+                    <th>Время (мс)</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in experiment_results %}
+                <tr>
+                    <td><strong>{{ r.method }}</strong></td>
+                    <td>{{ r.total_ocr }}</td>
+                    <td>{{ r.unique_plates }}</td>
+                    <td>{{ r.false_plates }}</td>
+                    <td>{{ r.duplicates }}</td>
+                    <td>{{ r.correct_plates }}</td>
+                    <td>{{ r.wrong_access }}</td>
+                    <td>{{ r.time_ms }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

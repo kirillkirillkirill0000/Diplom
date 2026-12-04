@@ -28,6 +28,7 @@ PLATE_MIN_HEIGHT = 15
 PLATE_MAX_HEIGHT = 150
 PLATE_MIN_ASPECT_RATIO = 2.2
 PLATE_MAX_ASPECT_RATIO = 6.8
+PLATE_TWO_LINE_MIN_ASPECT = 1.3  # Для двухстрочных номеров (грузовые, автобусы, прицепы)
 
 # ===== Предобработка изображения =====
 PREPROCESS_GAUSSIAN_BLUR_SIZE = 5
@@ -44,12 +45,32 @@ TESSERACT_OEM = 3  # Default + LSTM
 OCR_CONFIDENCE_THRESHOLD = 30
 OCR_MULTIPLE_ATTEMPTS = 5  # Количество попыток OCR с разной предобработкой
 
-# ===== Белорусские номерные знаки =====
-# Формат: 4 цифры + 2 буквы + 1 цифра региона
-# Внутренний формат: "1234AB7" (без пробелов и дефисов)
+# ===== Белорусские номерные знаки (СТБ 914-99) =====
+# Поддерживаемые типы знаков (внутренний формат без пробелов и дефисов):
+#   PASSENGER — легковые и стандартные:     1234АВ7  (DDDD LL R)
+#   EV        — электромобили (зелёные):    Е123АВ7  (E DDD LL R)
+#   TRUCK_BUS — грузовые и автобусы:        АВ12347  (LL DDDD R)
+#   TRAILER   — прицепы и полуприцепы:      А1234В7  (L DDDD L R)
+#   TAXI      — такси (жёлтый фон):         7ТАХ1234 (R TAX DDDD)
 PLATE_LENGTH = 7
-PLATE_DIGIT_POSITIONS = [0, 1, 2, 3, 6]  # Индексы, где ожидается цифра
-PLATE_LETTER_POSITIONS = [4, 5]           # Индексы, где ожидается буква
+PLATE_DIGIT_POSITIONS = [0, 1, 2, 3, 6]  # Базовые позиции цифр для стандартного типа
+PLATE_LETTER_POSITIONS = [4, 5]           # Базовые позиции букв для стандартного типа
+
+PLATE_TYPE_LABELS = {
+    "PASSENGER": "Легковой / стандартный",
+    "EV": "Электромобиль",
+    "TRUCK_BUS": "Грузовой / автобус",
+    "TRAILER": "Прицеп / полуприцеп",
+    "TAXI": "Такси",
+}
+
+PLATE_TEMPLATES = [
+    {"type": "PASSENGER", "pattern": ("D", "D", "D", "D", "L", "L", "R"), "priority": 0},
+    {"type": "EV",        "pattern": ("E", "D", "D", "D", "L", "L", "R"), "priority": 1},
+    {"type": "TRUCK_BUS", "pattern": ("L", "L", "D", "D", "D", "D", "R"), "priority": 2},
+    {"type": "TRAILER",   "pattern": ("L", "D", "D", "D", "D", "L", "R"), "priority": 3},
+    {"type": "TAXI",      "pattern": ("R_TAXI", "T", "A", "X", "D", "D", "D", "D"), "priority": 4},
+]
 
 # Допустимые буквы в белорусских номерах
 PLATE_ALLOWED_LETTERS = set("АВЕІКМНОРСТХ")
@@ -70,7 +91,7 @@ PLATE_LETTER_TO_DIGIT = {
     'І': '1', 'I': '1', 'l': '1', '|': '1', 'L': '1', 'J': '1',
     'З': '2', 'Z': '2', 'z': '2',
     'Б': '3',
-    'Ч': '4', 'A': '4',
+    'Ч': '4',
     'S': '5', 's': '5',
     'б': '6', 'G': '6',
     'Т': '7', 'T': '7',
@@ -80,6 +101,7 @@ PLATE_LETTER_TO_DIGIT = {
 
 # Региональные коды Беларуси
 PLATE_REGION_CODES = {0, 1, 2, 3, 4, 5, 6, 7, 8}
+PLATE_TAXI_REGION_CODES = {1, 2, 3, 4, 5, 6, 7}
 PLATE_REGION_NAMES = {
     0: "Специальные категории",
     1: "Брестская область",

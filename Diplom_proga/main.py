@@ -20,6 +20,7 @@ from ocr.tesseract_engine import TesseractEngine
 from filtering.normalizer import PlateNormalizer
 from filtering.validator import PlateValidator
 from filtering.stabilizer import PlateStabilizer
+from preprocessing.image_processor import ImageProcessor
 from tracking.vehicle_tracker import VehicleTracker
 from tracking.direction import DirectionDetector
 from access.access_controller import AccessController, AccessDecision
@@ -94,6 +95,7 @@ class VehicleAccessSystem:
             "access": None,
             "passage_confirmed": False,
             "direction": "UNKNOWN",
+            "lighting": ImageProcessor.analyze_lighting(frame),
             "line_y": self.direction_detector.line_y if config.DIRECTION_ENABLED else None,
             "tracked_boxes": [],
         }
@@ -249,6 +251,10 @@ class VehicleAccessSystem:
             logger.error(f"Критическая ошибка AccessController для {plate}: {e}")
             decision = AccessDecision(AccessDecision.SYSTEM_ERROR, str(e))
 
+        validation = self.validator.validate(plate)
+        plate_type = validation.plate_type or ""
+        plate_type_label = validation.plate_type_label or "Стандартный"
+
         event = PassageEvent(
             plate=plate,
             confidence=round(confidence, 1),
@@ -259,6 +265,7 @@ class VehicleAccessSystem:
             access_reason=decision.reason,
             direction=direction,
             processing_time=round(processing_time, 3),
+            plate_type=plate_type,
         )
 
         try:
@@ -273,15 +280,18 @@ class VehicleAccessSystem:
                 direction=event.direction,
                 processing_time=event.processing_time,
                 timestamp=event.timestamp,
+                plate_type=event.plate_type,
             )
         except Exception as e:
             logger.error(f"Ошибка записи события в SQLite: {e}")
 
         self._cooldown_cache[plate] = time.time()
-        display_plate = self.normalizer.format_display(plate)
+        display_plate = self.normalizer.format_display(plate, plate_type)
         self.latest_result = {
             "plate": plate,
             "display_plate": display_plate,
+            "plate_type": plate_type,
+            "plate_type_label": plate_type_label,
             "access_status": decision.status,
             "access_reason": decision.reason,
             "confidence": round(confidence, 1),

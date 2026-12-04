@@ -8,11 +8,27 @@
 </div>
 
 <div class="card">
+    <form method="GET" class="filter-form">
+        <div class="filter-row">
+            <div class="form-group">
+                <label for="q">Поиск по номеру или описанию</label>
+                <input type="text" id="q" name="q" value="{{ q or '' }}" placeholder="1234АВ7, автобус, Иванов..." class="input">
+            </div>
+            <div class="form-group filter-buttons">
+                <button type="submit" class="btn btn-primary">Найти</button>
+                <a href="{{ url_for('vehicles_list') }}" class="btn">Сбросить</a>
+            </div>
+        </div>
+    </form>
+</div>
+
+<div class="card">
     <div class="table-scroll">
         <table>
             <thead>
                 <tr>
                     <th>Номер</th>
+                    <th>Категория</th>
                     <th>Описание</th>
                     <th>Доступ</th>
                     <th>Действует с</th>
@@ -24,6 +40,7 @@
                 {% for v in vehicles %}
                 <tr>
                     <td class="plate-text">{{ v.plate }}</td>
+                    <td><span class="badge badge-info">{{ v.type_label }}</span></td>
                     <td>{{ v.description or '—' }}</td>
                     <td>
                         {% if v.access_allowed %}

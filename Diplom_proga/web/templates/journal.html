@@ -2,7 +2,15 @@
 {% block title %}Журнал проездов{% endblock %}
 
 {% block content %}
-<h1>Журнал проездов</h1>
+<div class="page-header">
+    <h1>Журнал проездов ({{ total }})</h1>
+    <div>
+        <a href="{{ url_for('journal_export', plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
+           class="btn btn-success btn-sm">Экспорт CSV</a>
+        <a href="{{ url_for('journal_export_excel', plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
+           class="btn btn-success btn-sm">Экспорт Excel</a>
+    </div>
+</div>
 
 <div class="card">
     <form method="GET" class="filter-form">
@@ -29,13 +37,24 @@
                     <option value="RECOGNITION_UNCERTAIN" {% if status_filter == 'RECOGNITION_UNCERTAIN' %}selected{% endif %}>Не распознан</option>
                 </select>
             </div>
+            <div class="form-group">
+                <label for="direction">Направление</label>
+                <select id="direction" name="direction" class="input">
+                    <option value="">Все</option>
+                    <option value="IN" {% if direction_filter == 'IN' %}selected{% endif %}>ВЪЕЗД (IN)</option>
+                    <option value="OUT" {% if direction_filter == 'OUT' %}selected{% endif %}>ВЫЕЗД (OUT)</option>
+                    <option value="UNKNOWN" {% if direction_filter == 'UNKNOWN' %}selected{% endif %}>UNKNOWN</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>
+                    <input type="checkbox" name="only_edited" value="1" {% if only_edited %}checked{% endif %}>
+                    Только правленные вручную
+                </label>
+            </div>
             <div class="form-group filter-buttons">
                 <button type="submit" class="btn btn-primary">Найти</button>
                 <a href="{{ url_for('journal') }}" class="btn">Сбросить</a>
-                <a href="{{ url_for('journal_export', plate=plate, date_from=date_from, date_to=date_to, status=status_filter) }}"
-                   class="btn btn-success">Экспорт CSV</a>
-                <a href="{{ url_for('journal_export_excel', plate=plate, date_from=date_from, date_to=date_to, status=status_filter) }}"
-                   class="btn btn-success">Экспорт Excel</a>
             </div>
         </div>
     </form>
@@ -52,16 +71,25 @@
                     <th>Причина</th>
                     <th>Confidence</th>
                     <th>Score</th>
-                    <th>Направление</th>
+                    <th>Напр.</th>
                     <th>Фото</th>
                     <th>Время</th>
+                    <th>Действия</th>
                 </tr>
             </thead>
             <tbody>
                 {% for p in passages %}
                 <tr>
                     <td>{{ p.id }}</td>
-                    <td class="plate-text">{{ p.plate }}</td>
+                    <td>
+                        <span class="plate-text">{{ p.plate }}</span>
+                        {% if p.plate_type %}
+                            <div class="sub-note">{{ plate_type_labels.get(p.plate_type, p.plate_type) }}</div>
+                        {% endif %}
+                        {% if p.is_edited %}
+                            <div><span class="badge badge-warning">Изменено (было: {{ p.original_plate }})</span></div>
+                        {% endif %}
+                    </td>
                     <td>
                         {% if p.access_status == 'ALLOWED' %}
                             <span class="badge badge-success">Допущен</span>
@@ -79,16 +107,21 @@
                     <td>{{ "%.0f%%"|format(p.confidence) if p.confidence else '—' }}</td>
                     <td>{{ "%.1f"|format(p.score) if p.score else '—' }}</td>
                     <td>{{ p.direction or 'UNKNOWN' }}</td>
-                    <td>
+                    <td class="actions">
                         {% if p.image_path %}
-                            <a href="{{ url_for('passage_photo', passage_id=p.id) }}" target="_blank" class="btn btn-sm">Кадр</a>
+                            <button type="button" class="btn btn-sm"
+                                    onclick="openPhoto('{{ url_for('passage_photo', passage_id=p.id) }}', 'Кадр проезда #{{ p.id }} ({{ p.plate }})')">Кадр</button>
                         {% endif %}
                         {% if p.plate_image_path %}
-                            <a href="{{ url_for('passage_plate_photo', passage_id=p.id) }}" target="_blank" class="btn btn-sm">Номер</a>
+                            <button type="button" class="btn btn-sm"
+                                    onclick="openPhoto('{{ url_for('passage_plate_photo', passage_id=p.id) }}', 'Область номера #{{ p.id }} ({{ p.plate }})')">Номер</button>
                         {% endif %}
                         {% if not p.image_path and not p.plate_image_path %}—{% endif %}
                     </td>
                     <td>{{ p.created_at }}</td>
+                    <td>
+                        <a href="{{ url_for('passage_edit', passage_id=p.id) }}" class="btn btn-sm">Изменить</a>
+                    </td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -98,15 +131,36 @@
     {% if total_pages > 1 %}
     <div class="pagination">
         {% if page > 1 %}
-            <a href="{{ url_for('journal', page=page-1, plate=plate, date_from=date_from, date_to=date_to, status=status_filter) }}"
+            <a href="{{ url_for('journal', page=page-1, plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
                class="btn btn-sm">← Назад</a>
         {% endif %}
         <span class="page-info">Страница {{ page }} из {{ total_pages }}</span>
         {% if page < total_pages %}
-            <a href="{{ url_for('journal', page=page+1, plate=plate, date_from=date_from, date_to=date_to, status=status_filter) }}"
+            <a href="{{ url_for('journal', page=page+1, plate=plate, date_from=date_from, date_to=date_to, status=status_filter, direction=direction_filter, only_edited='1' if only_edited else '') }}"
                class="btn btn-sm">Вперёд →</a>
         {% endif %}
     </div>
     {% endif %}
 </div>
+
+<div id="photoModal" class="modal" onclick="closePhoto()">
+    <div class="modal-content" onclick="event.stopPropagation()">
+        <div class="modal-header">
+            <strong id="photoModalTitle">Просмотр фото</strong>
+            <button type="button" class="btn btn-sm" onclick="closePhoto()">Закрыть</button>
+        </div>
+        <img id="photoModalImg" src="" alt="Фото события" class="modal-img">
+    </div>
+</div>
+
+<script>
+function openPhoto(url, title) {
+    document.getElementById('photoModalImg').src = url;
+    document.getElementById('photoModalTitle').textContent = title;
+    document.getElementById('photoModal').style.display = 'flex';
+}
+function closePhoto() {
+    document.getElementById('photoModal').style.display = 'none';
+}
+</script>
 {% endblock %}

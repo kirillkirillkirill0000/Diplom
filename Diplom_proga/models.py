@@ -24,6 +24,7 @@ class PassageEvent:
     access_reason: str = ""
     direction: str = "UNKNOWN"
     processing_time: float = 0.0
+    plate_type: str = ""
 
     @property
     def is_allowed(self) -> bool:
@@ -50,4 +51,5 @@ class PassageEvent:
             "access_reason": self.access_reason,
             "direction": self.direction,
             "processing_time": self.processing_time,
+            "plate_type": self.plate_type,
         }

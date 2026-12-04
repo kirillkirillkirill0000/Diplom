@@ -8,11 +8,13 @@
 </head>
 <body>
     <nav class="navbar">
-        <div class="nav-brand">Система контроля проезда ТС</div>
+        <div class="nav-brand">КПП — Система контроля проезда ТС</div>
         <div class="nav-links">
             <a href="{{ url_for('index') }}">Главная</a>
             <a href="{{ url_for('vehicles_list') }}">Транспортные средства</a>
             <a href="{{ url_for('journal') }}">Журнал проездов</a>
+            <a href="{{ url_for('audit_view') }}">Аудит и логи</a>
+            <a href="{{ url_for('settings_view') }}">Настройки и тесты</a>
         </div>
     </nav>
 
@@ -29,7 +31,7 @@
     </main>
 
     <footer class="footer">
-        <p>Система контроля проезда ТС — Локальная версия</p>
+        <p>Автономная локальная система контроля проезда ТС (127.0.0.1 — изолированный контур)</p>
     </footer>
 </body>
 </html>

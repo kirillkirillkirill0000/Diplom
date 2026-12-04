@@ -98,6 +98,11 @@ class DebugOverlay:
         status_color = (0, 255, 255) if status in ("STABILIZING", "SEARCHING") else color
         self._put_text(frame, f"Status: {status}", 10, y, status_color); y += lh
 
+        lighting = system_state.get("lighting")
+        if lighting:
+            lcolor = (0, 200, 255) if lighting != "NORMAL" else white
+            self._put_text(frame, f"Lighting: {lighting}", 10, y, lcolor); y += lh
+
         access = system_state.get("access")
         if access is not None:
             acolor = (0, 255, 0) if access else (0, 0, 255)

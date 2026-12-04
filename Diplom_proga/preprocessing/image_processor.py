@@ -122,8 +122,51 @@ class ImageProcessor:
         table = np.array([(i / 255.0) ** inv_gamma * 255 for i in range(256)], dtype=np.uint8)
         return cv2.LUT(gray, table)
 
-    def get_preprocessing_strategies(self):
-        """Набор стратегий предобработки для разных условий освещения."""
+    @staticmethod
+    def min_channel_gray(image):
+        """
+        Извлекает минимальный цветовой канал min(B, G, R).
+        Превращает зелёные символы электромобилей и цветные спецномера в чёткий тёмный текст.
+        """
+        if len(image.shape) == 3:
+            return np.min(image, axis=2)
+        return image.copy()
+
+    @staticmethod
+    def analyze_lighting(image) -> str:
+        """
+        Оценивает условия освещённости / погоды кадра:
+        LOW_LIGHT (темно), GLARE (засвет/блик), LOW_CONTRAST (туман/дождь), NORMAL.
+        """
+        if image is None or image.size == 0:
+            return "NORMAL"
+        gray = ImageProcessor.to_grayscale(image)
+        mean_val = float(gray.mean())
+        std_val = float(gray.std())
+        overexposed_ratio = float(np.mean(gray > 242))
+        if mean_val < 70.0:
+            return "LOW_LIGHT"
+        if overexposed_ratio > 0.35 or mean_val > 210.0:
+            return "GLARE"
+        if std_val < 22.0:
+            return "LOW_CONTRAST"
+        return "NORMAL"
+
+    @staticmethod
+    def has_colored_text(image) -> bool:
+        """Проверяет, есть ли цветные символы (например, зелёный шрифт электромобилей)."""
+        if image is None or image.size == 0 or len(image.shape) < 3:
+            return False
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        # Зелёный диапазон (электромобили) с заметной насыщенностью
+        green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 95) & (hsv[:, :, 1] > 45) & (hsv[:, :, 2] > 40)
+        return float(np.mean(green)) > 0.03
+
+    def get_preprocessing_strategies(self, image=None):
+        """
+        Адаптивный набор стратегий предобработки под разные условия освещения,
+        погоды и типы номерных знаков (в т.ч. электромобили и плохое освещение).
+        """
         def _otsu(img):
             resized = self.resize_for_ocr(self.to_grayscale(img))
             blurred = cv2.GaussianBlur(resized, (3, 3), 0)
@@ -143,9 +186,29 @@ class ImageProcessor:
             sharp = self.sharpen(resized)
             return self.add_white_border(self.otsu_threshold(sharp))
 
-        return [
+        def _min_channel_otsu(img):
+            mc = self.min_channel_gray(img)
+            resized = self.resize_for_ocr(mc)
+            enhanced = self.clahe_enhance(resized)
+            return self.add_white_border(self.otsu_threshold(enhanced))
+
+        def _low_light_gamma(img):
+            g = self.gamma_correction(img, gamma=1.8)
+            resized = self.resize_for_ocr(g)
+            enhanced = self.clahe_enhance(resized)
+            return self.add_white_border(self.otsu_threshold(enhanced))
+
+        strategies = [
             ("otsu", _otsu),
             ("adaptive", _adaptive),
             ("clahe", _clahe_otsu),
             ("sharpen", _sharpen_otsu),
         ]
+
+        if image is not None and image.size > 0:
+            if self.has_colored_text(image):
+                strategies.insert(0, ("min_channel", _min_channel_otsu))
+            lighting = self.analyze_lighting(image)
+            if lighting in ("LOW_LIGHT", "LOW_CONTRAST"):
+                strategies.insert(1, ("low_light", _low_light_gamma))
+        return strategies

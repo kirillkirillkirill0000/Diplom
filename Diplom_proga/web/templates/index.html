@@ -2,7 +2,31 @@
 {% block title %}Главная — Контроль проезда ТС{% endblock %}
 
 {% block content %}
-<h1>Панель управления</h1>
+<div class="page-header">
+    <h1>Панель управления КПП</h1>
+    <button type="button" class="btn btn-sm" id="toggleDebugBtn" onclick="toggleDebug()">
+        Отладка: {{ 'ВКЛ' if debug_enabled else 'ВЫКЛ' }}
+    </button>
+</div>
+
+<div class="stats-grid">
+    <div class="stat-card">
+        <div class="stat-value" id="statTotal">{{ stats.total }}</div>
+        <div class="stat-label">Проездов сегодня</div>
+    </div>
+    <div class="stat-card stat-success">
+        <div class="stat-value" id="statAllowed">{{ stats.allowed }}</div>
+        <div class="stat-label">Допущено</div>
+    </div>
+    <div class="stat-card stat-danger">
+        <div class="stat-value" id="statDenied">{{ stats.denied }}</div>
+        <div class="stat-label">Запрещено</div>
+    </div>
+    <div class="stat-card stat-warning">
+        <div class="stat-value" id="statUncertain">{{ stats.uncertain }}</div>
+        <div class="stat-label">Не распознано</div>
+    </div>
+</div>
 
 <div class="grid-2">
     <div class="card">
@@ -16,6 +40,7 @@
         <h2>Последнее распознанное ТС</h2>
         <div id="latestResult" class="result-box">
             <p class="result-plate">—</p>
+            <p class="result-type" id="metricType"></p>
             <p class="result-status">Ожидание...</p>
             <p class="result-reason"></p>
             <div class="result-metrics">
@@ -77,7 +102,10 @@
                 <tbody>
                     {% for p in passages %}
                     <tr>
-                        <td class="plate-text">{{ p.plate }}</td>
+                        <td class="plate-text">
+                            {{ p.plate }}
+                            {% if p.is_edited %}<span class="badge badge-warning">ред.</span>{% endif %}
+                        </td>
                         <td>
                             {% if p.access_status == 'ALLOWED' %}
                                 <span class="badge badge-success">Допущен</span>
@@ -99,14 +127,39 @@
 </div>
 
 <script>
+const lightingNames = {
+    NORMAL: 'Нормальное освещение',
+    LOW_LIGHT: 'Слабое освещение (ночь/тень)',
+    GLARE: 'Засветка / блики',
+    LOW_CONTRAST: 'Низкий контраст (туман/дождь)'
+};
+
+function toggleDebug() {
+    fetch('/api/toggle_debug', { method: 'POST' })
+        .then(r => r.json())
+        .then(data => {
+            document.getElementById('toggleDebugBtn').textContent =
+                'Отладка: ' + (data.enabled ? 'ВКЛ' : 'ВЫКЛ');
+        })
+        .catch(() => {});
+}
+
 function updateResult() {
     fetch('/latest_result')
         .then(r => r.json())
         .then(data => {
             const el = document.getElementById('latestResult');
             const stateEl = document.getElementById('pipelineState');
+            if (data.today_stats) {
+                document.getElementById('statTotal').textContent = data.today_stats.total;
+                document.getElementById('statAllowed').textContent = data.today_stats.allowed;
+                document.getElementById('statDenied').textContent = data.today_stats.denied;
+                document.getElementById('statUncertain').textContent = data.today_stats.uncertain;
+            }
             if (stateEl) {
                 let st = data.system_status || 'IDLE';
+                const lightLabel = lightingNames[data.lighting] || data.lighting || 'Норма';
+                st += ` | Условия: ${lightLabel}`;
                 if (data.candidate_plate) {
                     st += ` | Кандидат: ${data.candidate_plate} (набл.: ${data.observations || 0})`;
                 }
@@ -114,6 +167,7 @@ function updateResult() {
             }
             if (data.plate && data.plate !== '-') {
                 el.querySelector('.result-plate').textContent = data.display_plate || data.plate;
+                document.getElementById('metricType').textContent = data.plate_type_label || '';
                 const allowed = data.access_status === 'ALLOWED';
                 const statusEl = el.querySelector('.result-status');
                 statusEl.textContent = allowed ? 'ДОСТУП РАЗРЕШЁН' : 'ДОСТУП ЗАПРЕЩЁН';
