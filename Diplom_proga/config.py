@@ -45,7 +45,20 @@ PREPROCESS_DILATE_ITERATIONS = 2
 PREPROCESS_ERODE_ITERATIONS = 1
 
 # ===== OCR Tesseract =====
-TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+def _find_tesseract_cmd() -> str:
+    candidates = [
+        os.path.join(BASE_DIR, "Tesseract-OCR", "tesseract.exe"),
+        os.path.join(RESOURCE_DIR, "Tesseract-OCR", "tesseract.exe"),
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return "tesseract"
+
+
+TESSERACT_CMD = _find_tesseract_cmd()
 TESSERACT_LANG = "eng"
 TESSERACT_PSM = 7  # Одна строка текста
 TESSERACT_OEM = 3  # Default + LSTM
