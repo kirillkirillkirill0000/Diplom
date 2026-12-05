@@ -1,11 +1,12 @@
 """
 Главный модуль системы контроля проезда транспортных средств.
 Реализует высокоскоростной неблокирующий конвейер КПП:
-  Поток захвата/трекинга (нативный FPS камеры, без фризов видео) +
-  Фоновый OCR-воркер с параллельным Tesseract ->
+  Авторизация дежурного (ФИО) + Автоочистка технических логов (> 14 дней) ->
+  Поток захвата/трекинга + Фоновый OCR-воркер ->
   Нормализация и валидация (все типы номеров РБ) ->
   Межкадровый консенсус и взвешенная оценка ->
-  Контроль доступа (SQLite) и учёт времени на территории ->
+  Контроль доступа (постоянный автопропуск / временный с подтверждением дежурного / отказ) ->
+  Автоматический учёт ВЪЕЗД / ВЫЕЗД и времени на территории ->
   Локальный веб-интерфейс 127.0.0.1:5000.
 """
 
@@ -16,6 +17,7 @@ import sys
 import queue
 import threading
 import logging
+from logging.handlers import TimedRotatingFileHandler
 from datetime import datetime
 import config
 from camera.capture import VideoCapture
@@ -28,26 +30,36 @@ from preprocessing.image_processor import ImageProcessor
 from tracking.vehicle_tracker import VehicleTracker
 from tracking.direction import DirectionDetector
 from access.access_controller import AccessController, AccessDecision
+from access.auth import cleanup_old_logs, validate_operator_fio
 from database.database import Database
 from models import PassageEvent
 from debug_overlay import DebugOverlay
+
+# Очистка устаревших технических логов (>= 7 дней; журнал в SQLite хранится постоянно)
+cleanup_old_logs(config.LOG_FILE, getattr(config, "LOG_RETENTION_DAYS", 14))
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[
-        logging.FileHandler(config.LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler()
-    ]
+        TimedRotatingFileHandler(
+            config.LOG_FILE,
+            when="midnight",
+            interval=1,
+            backupCount=max(7, getattr(config, "LOG_RETENTION_DAYS", 14)),
+            encoding="utf-8",
+        ),
+        logging.StreamHandler(),
+    ],
 )
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
 class VehicleAccessSystem:
-    """Автономный комплекс контроля проезда транспортных средств (режим КПП / парковки)."""
+    """Автономный комплекс контроля проезда транспортных средств."""
 
-    def __init__(self, video_source=None, debug=None, headless=False):
+    def __init__(self, video_source=None, debug=None, headless=False, operator_name: str = ""):
         self.capture = VideoCapture(video_source)
         self.detector = PlateDetector()
         self.ocr_engine = TesseractEngine()
@@ -61,10 +73,12 @@ class VehicleAccessSystem:
         self.debug = DebugOverlay(enabled=debug if debug is not None else config.DEBUG_MODE)
         self.headless = headless
 
+        self.active_operator: str = operator_name or "Не авторизован"
         self.running = False
         self.frame_count = 0
         self.latest_frame = None
         self.latest_result = None
+        self.pending_decision = None
         self.system_state = {}
         self._cooldown_cache: dict[str, float] = {}
         self._empty_ocr_streak: dict[int, int] = {}
@@ -78,6 +92,17 @@ class VehicleAccessSystem:
         self._worker_thread: threading.Thread | None = None
 
         os.makedirs(config.IMAGES_DIR, exist_ok=True)
+
+    def set_operator(self, fio: str) -> None:
+        """Устанавливает текущего дежурного оператора на посту и фиксирует в аудите."""
+        with self._state_lock:
+            old_op = self.active_operator
+            self.active_operator = fio
+        self.db.add_audit_log(
+            "shift", "operator", "SHIFT_CHANGE", "active_operator",
+            old_op, fio, f"Заступил на пост дежурный: {fio}", operator_name=fio
+        )
+        logger.info(f"[SHIFT] Дежурный на посту: {fio}")
 
     def _prepare_detection_step(self, frame) -> tuple[list, list[tuple[int, object]]]:
         """Обновляет детекцию, трекер и базовое состояние кадра (быстро, без OCR)."""
@@ -250,7 +275,7 @@ class VehicleAccessSystem:
 
     def _finalize_passage(self, frame, plate_crop, plate: str, confidence: float,
                           score: float, direction: str, processing_time: float) -> None:
-        """Выполняет проверку доступа, сохраняет фото и фиксирует PassageEvent в SQLite."""
+        """Выполняет проверку доступа, учёт ВЪЕЗД/ВЫЕЗД, сохраняет фото и PassageEvent."""
         img_path, plate_path = self._save_photos(frame, plate_crop, plate)
 
         try:
@@ -262,6 +287,19 @@ class VehicleAccessSystem:
         validation = self.validator.validate(plate)
         plate_type = validation.plate_type or ""
         plate_type_label = validation.plate_type_label or "Стандартный"
+        operator_name = self.active_operator
+
+        # При автоматическом допуске определяем ВЪЕЗД или ВЫЕЗД по нахождению на территории
+        territory_info = None
+        final_direction = direction
+        if decision.is_allowed and getattr(config, "TERRITORY_TRACKING_ENABLED", True):
+            try:
+                territory_info = self.db.record_territory_movement(
+                    plate, direction=direction, passage_id=None, timestamp=time.time()
+                )
+                final_direction = territory_info["direction"]
+            except Exception as e:
+                logger.error(f"Ошибка учёта времени на территории: {e}")
 
         event = PassageEvent(
             plate=plate,
@@ -271,9 +309,10 @@ class VehicleAccessSystem:
             plate_image_path=plate_path,
             access_status=decision.status,
             access_reason=decision.reason,
-            direction=direction,
+            direction=final_direction,
             processing_time=round(processing_time, 3),
             plate_type=plate_type,
+            operator_name=operator_name,
         )
 
         passage_id = 0
@@ -290,19 +329,30 @@ class VehicleAccessSystem:
                 processing_time=event.processing_time,
                 timestamp=event.timestamp,
                 plate_type=event.plate_type,
+                operator_name=event.operator_name,
             )
+            # Если сессия создана/закрыта, привязываем passage_id
+            if territory_info and passage_id:
+                conn = self.db._get_conn()
+                try:
+                    col = "entry_passage_id" if territory_info["action"] == "ENTRY" else "exit_passage_id"
+                    conn.execute(
+                        f"UPDATE parking_sessions SET {col} = ? WHERE plate = ? AND id = ("
+                        "SELECT MAX(id) FROM parking_sessions WHERE plate = ?)",
+                        (passage_id, self.db._canon_plate(plate), self.db._canon_plate(plate))
+                    )
+                    conn.commit()
+                finally:
+                    self.db._close_conn(conn)
         except Exception as e:
             logger.error(f"Ошибка записи события в SQLite: {e}")
 
-        if decision.is_allowed and getattr(config, "PARKING_MODE_ENABLED", True):
-            try:
-                self.db.record_parking_movement(
-                    plate, direction=direction, passage_id=passage_id, timestamp=event.timestamp
-                )
-            except Exception as e:
-                logger.error(f"Ошибка учёта времени пребывания: {e}")
-
         display_plate = self.normalizer.format_display(plate, plate_type)
+        needs_operator_decision = (
+            decision.status == AccessDecision.PENDING_OPERATOR
+            or (decision.status == AccessDecision.DENIED and decision.vehicle is None)
+        )
+
         with self._state_lock:
             self._cooldown_cache[plate] = time.time()
             self.latest_result = {
@@ -315,21 +365,35 @@ class VehicleAccessSystem:
                 "access_reason": decision.reason,
                 "confidence": round(confidence, 1),
                 "score": round(score, 2),
-                "direction": direction,
+                "direction": final_direction,
+                "operator_name": operator_name,
                 "has_plate_photo": bool(plate_path),
                 "has_full_photo": bool(img_path),
                 "timestamp": datetime.now().strftime("%H:%M:%S"),
             }
+            if needs_operator_decision:
+                self.pending_decision = {
+                    "passage_id": passage_id,
+                    "plate": plate,
+                    "display_plate": display_plate,
+                    "plate_type_label": plate_type_label,
+                    "is_temporary": decision.status == AccessDecision.PENDING_OPERATOR,
+                    "is_on_territory": self.db.is_on_territory(plate),
+                    "reason": decision.reason,
+                    "timestamp": datetime.now().strftime("%H:%M:%S"),
+                }
+            elif decision.is_allowed:
+                self.pending_decision = None
+
             self.system_state["access"] = decision.is_allowed
             self.system_state["passage_confirmed"] = True
-            self.system_state["direction"] = direction
+            self.system_state["direction"] = final_direction
             self.system_state["status"] = "PASSAGE_CONFIRMED"
 
         region = self.validator.get_region_name(plate) or "?"
         logger.info(
-            f"ПРОЕЗД ПОДТВЕРЖДЁН: {display_plate} ({region}) | "
-            f"{decision.status} — {decision.reason} | "
-            f"conf={confidence:.1f}%, score={score:.1f}, dir={direction}"
+            f"ПРОЕЗД: {display_plate} ({region}) | {decision.status} — {decision.reason} | "
+            f"conf={confidence:.1f}%, score={score:.1f}, dir={final_direction}, дежурный='{operator_name}'"
         )
 
     def _record_uncertain(self, frame, plate_crop, tid: int, vehicle,
@@ -358,13 +422,16 @@ class VehicleAccessSystem:
                 plate_image_path=plate_path,
                 direction="UNKNOWN",
                 processing_time=round(processing_time, 3),
+                operator_name=self.active_operator,
             )
         except Exception as e:
             logger.error(f"Ошибка записи UNCERTAIN в SQLite: {e}")
 
         self.system_state["status"] = "RECOGNITION_UNCERTAIN"
         self.system_state["access"] = False
-        logger.warning(f"Неуверенное распознавание (трек {tid}): {plate_text} — {reason}")
+        logger.warning(
+            f"Неуверенное распознавание (трек {tid}): {plate_text} — {reason} | дежурный='{self.active_operator}'"
+        )
 
     def _handle_completed_tracks(self) -> None:
         completed = self.tracker.get_completed_tracks()
@@ -402,7 +469,10 @@ class VehicleAccessSystem:
 
     def run(self):
         source_info = self.capture.get_source_info()
-        logger.info(f"Запуск системы. Режим: {source_info['mode']}, источник: {source_info['source']}")
+        logger.info(
+            f"Запуск системы. Дежурный: '{self.active_operator}' | "
+            f"Режим: {source_info['mode']}, источник: {source_info['source']}"
+        )
         self.running = True
 
         try:
@@ -438,7 +508,6 @@ class VehicleAccessSystem:
                         if is_file:
                             self.process_frame(frame)
                         else:
-                            # Неблокирующий режим для USB-камеры: видео не тормозит во время OCR
                             _, active_tracks = self._prepare_detection_step(frame)
                             if active_tracks and self._ocr_queue.empty():
                                 now_ts = time.time()
@@ -495,18 +564,60 @@ class VehicleAccessSystem:
                 cv2.destroyAllWindows()
             except Exception:
                 pass
-        logger.info(f"Система остановлена. Обработано кадров: {self.frame_count}")
+        logger.info(
+            f"Система остановлена. Дежурный: '{self.active_operator}' | Обработано кадров: {self.frame_count}"
+        )
+
+
+def prompt_operator_fio() -> str:
+    """Интерактивная авторизация дежурного при запуске с проверкой ФИО."""
+    print("\n" + "=" * 58)
+    print("  АВТОРИЗАЦИЯ ДЕЖУРНОГО ОПЕРАТОРА КПП")
+    print("  Введите Фамилию Имя Отчество (например: Иванов Иван Иванович)")
+    print("=" * 58)
+    while True:
+        try:
+            raw = input("ФИО дежурного: ")
+        except EOFError:
+            return "Дежурный Оператор Поста"
+        ok, norm_fio, err = validate_operator_fio(raw)
+        if ok:
+            print(f"Авторизация успешна. На посту: {norm_fio}\n")
+            return norm_fio
+        print(f"Ошибка ввода: {err}. Повторите попытку.\n")
 
 
 if __name__ == "__main__":
     from web.app import create_app, app as flask_app
     import config as cfg
 
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    source = args[0] if args else None
+    operator_fio = ""
+    positional_args = []
+    i = 1
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        if arg == "--operator" and i + 1 < len(sys.argv):
+            ok, norm_fio, err = validate_operator_fio(sys.argv[i + 1])
+            if not ok:
+                print(f"Некорректное ФИО в --operator: {err}")
+                sys.exit(1)
+            operator_fio = norm_fio
+            i += 2
+            continue
+        if not arg.startswith("--"):
+            positional_args.append(arg)
+        i += 1
+
+    if not operator_fio:
+        operator_fio = prompt_operator_fio()
+
+    source = positional_args[0] if positional_args else None
     debug = "--debug" in sys.argv
     headless = "--headless" in sys.argv
-    system = VehicleAccessSystem(video_source=source, debug=debug, headless=headless)
+    system = VehicleAccessSystem(
+        video_source=source, debug=debug, headless=headless, operator_name=operator_fio
+    )
+    system.set_operator(operator_fio)
 
     create_app(system)
     flask_thread = threading.Thread(

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Главная — Панель оператора КПП{% endblock %}
+{% block title %}Главная — Панель дежурного КПП{% endblock %}
 
 {% block content %}
 <div class="page-header">
@@ -9,6 +9,25 @@
         <button type="button" class="btn btn-sm" id="toggleDebugBtn" onclick="toggleDebug()">
             Отладка: {{ 'ВКЛ' if debug_enabled else 'ВЫКЛ' }}
         </button>
+    </div>
+</div>
+
+<!-- Запрос решения дежурного для временного / неизвестного ТС -->
+<div class="pending-banner" id="pendingBanner" style="{% if not pending_decision %}display:none;{% endif %}">
+    <div>
+        <div class="pending-title" id="pendingTitle">
+            {% if pending_decision %}
+                Требуется решение дежурного: {{ pending_decision.display_plate }}
+            {% endif %}
+        </div>
+        <div class="pending-sub" id="pendingReason">
+            {% if pending_decision %}{{ pending_decision.reason }}{% endif %}
+        </div>
+    </div>
+    <div class="pending-actions">
+        <button type="button" class="btn btn-success btn-sm" onclick="resolvePending('allow_once')">✓ Разрешить проезд</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="resolvePending('allow_permanent')">★ В постоянные и пропустить</button>
+        <button type="button" class="btn btn-danger btn-sm" onclick="resolvePending('deny')">✕ Отказать</button>
     </div>
 </div>
 
@@ -56,7 +75,7 @@
             </div>
             <div id="quickAllowWrap" style="display:none; margin-top: 1rem;">
                 <button type="button" class="btn btn-primary btn-sm" onclick="quickAllowLatest()">
-                    + Добавить номер в базу разрешённых
+                    + Добавить в постоянную базу
                 </button>
             </div>
             <p class="result-pipeline" id="pipelineState">Состояние: IDLE</p>
@@ -73,7 +92,7 @@
                     <tr>
                         <th>Номер</th>
                         <th>Время въезда</th>
-                        <th>На объекте</th>
+                        <th>На территории</th>
                         <th>Действие</th>
                     </tr>
                 </thead>
@@ -99,7 +118,7 @@
         {% if closed_parking %}
         <div class="sub-note" style="margin-top: 0.75rem;">
             Последний выезд: <strong>{{ closed_parking[0].plate }}</strong> —
-            {{ closed_parking[0].duration_minutes }} мин ({{ closed_parking[0].fee_amount }} BYN)
+            время на территории: {{ closed_parking[0].duration_minutes }} мин
         </div>
         {% endif %}
     </div>
@@ -112,7 +131,8 @@
                     <tr>
                         <th>Номер</th>
                         <th>Статус</th>
-                        <th>Причина</th>
+                        <th>Напр.</th>
+                        <th>Дежурный</th>
                         <th>Время</th>
                     </tr>
                 </thead>
@@ -126,13 +146,16 @@
                         <td>
                             {% if p.access_status == 'ALLOWED' %}
                                 <span class="badge badge-success">Допущен</span>
+                            {% elif p.access_status == 'PENDING_OPERATOR' %}
+                                <span class="badge badge-warning">Ожидает решения</span>
                             {% elif p.access_status == 'RECOGNITION_UNCERTAIN' %}
                                 <span class="badge badge-warning">Не распознан</span>
                             {% else %}
                                 <span class="badge badge-danger">Запрещён</span>
                             {% endif %}
                         </td>
-                        <td>{{ p.access_reason or '—' }}</td>
+                        <td>{{ p.direction or 'UNKNOWN' }}</td>
+                        <td class="sub-note">{{ p.operator_name or '—' }}</td>
                         <td>{{ p.created_at }}</td>
                     </tr>
                     {% endfor %}
@@ -152,6 +175,7 @@ const lightingNames = {
 };
 let lastPassageKey = null;
 let lastLatestPlate = null;
+let currentPending = {{ pending_decision|tojson if pending_decision else 'null' }};
 let soundEnabled = false;
 
 function toggleSound() {
@@ -185,18 +209,50 @@ function toggleDebug() {
         .catch(() => {});
 }
 
+function renderPending(pending) {
+    currentPending = pending;
+    const banner = document.getElementById('pendingBanner');
+    if (!pending) {
+        banner.style.display = 'none';
+        return;
+    }
+    const modeLabel = pending.is_temporary ? 'Временный пропуск' : 'Неизвестное ТС';
+    const ioHint = pending.is_on_territory ? ' (ВЫЕЗД с территории)' : ' (ВЪЕЗД на территорию)';
+    document.getElementById('pendingTitle').textContent =
+        `Требуется решение дежурного: ${pending.display_plate || pending.plate} — ${modeLabel}${ioHint}`;
+    document.getElementById('pendingReason').textContent = pending.reason || '';
+    banner.style.display = 'flex';
+}
+
+function resolvePending(action) {
+    if (!currentPending) return;
+    fetch('/api/resolve_decision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            action: action,
+            plate: currentPending.plate,
+            passage_id: currentPending.passage_id
+        })
+    }).then(r => r.json()).then(d => {
+        if (d.ok) {
+            renderPending(null);
+            refreshDashboard();
+        } else {
+            alert(d.error || 'Ошибка обработки решения');
+        }
+    }).catch(() => {});
+}
+
 function quickAllowLatest() {
     if (!lastLatestPlate) return;
     fetch('/api/quick_allow', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plate: lastLatestPlate, description: 'Добавлено с панели оператора' })
+        body: JSON.stringify({ plate: lastLatestPlate })
     }).then(r => r.json()).then(d => {
-        if (d.ok) {
-            refreshDashboard();
-        } else {
-            alert(d.error || 'Не удалось добавить номер');
-        }
+        if (d.ok) refreshDashboard();
+        else alert(d.error || 'Не удалось добавить номер');
     }).catch(() => {});
 }
 
@@ -210,6 +266,12 @@ function refreshDashboard() {
     fetch('/api/dashboard_state')
         .then(r => r.json())
         .then(data => {
+            if (data.active_operator) {
+                const navOp = document.getElementById('navOperator');
+                if (navOp) navOp.textContent = data.active_operator;
+            }
+            renderPending(data.pending_decision);
+
             if (data.today_stats) {
                 document.getElementById('statTotal').textContent = data.today_stats.total;
                 document.getElementById('statAllowed').textContent = data.today_stats.allowed;
@@ -231,7 +293,7 @@ function refreshDashboard() {
             const el = document.getElementById('latestResult');
             if (res.plate && res.plate !== '-') {
                 lastLatestPlate = res.plate;
-                const key = `${res.plate}_${res.timestamp || ''}`;
+                const key = `${res.plate}_${res.timestamp || ''}_${res.access_status || ''}`;
                 if (lastPassageKey !== null && lastPassageKey !== key) {
                     playBeep(res.access_status === 'ALLOWED');
                 }
@@ -248,10 +310,17 @@ function refreshDashboard() {
                     thumbWrap.style.display = 'none';
                 }
 
-                const allowed = res.access_status === 'ALLOWED';
                 const statusEl = el.querySelector('.result-status');
-                statusEl.textContent = allowed ? 'ДОСТУП РАЗРЕШЁН' : 'ДОСТУП ЗАПРЕЩЁН';
-                statusEl.className = 'result-status ' + (allowed ? 'text-success' : 'text-danger');
+                if (res.access_status === 'ALLOWED') {
+                    statusEl.textContent = 'ДОСТУП РАЗРЕШЁН';
+                    statusEl.className = 'result-status text-success';
+                } else if (res.access_status === 'PENDING_OPERATOR') {
+                    statusEl.textContent = 'ОЖИДАЕТ РЕШЕНИЯ ДЕЖУРНОГО';
+                    statusEl.className = 'result-status text-warning';
+                } else {
+                    statusEl.textContent = 'ДОСТУП ЗАПРЕЩЁН';
+                    statusEl.className = 'result-status text-danger';
+                }
                 el.querySelector('.result-reason').textContent = res.access_reason || '';
                 document.getElementById('metricConf').textContent =
                     'Confidence: ' + (res.confidence !== null && res.confidence !== undefined ? res.confidence + '%' : '—');
@@ -261,7 +330,7 @@ function refreshDashboard() {
                     'Направление: ' + (res.direction || 'UNKNOWN');
 
                 document.getElementById('quickAllowWrap').style.display =
-                    (res.access_status === 'DENIED') ? 'block' : 'none';
+                    (res.access_status === 'DENIED' && !data.pending_decision) ? 'block' : 'none';
             }
 
             if (Array.isArray(data.recent_passages)) {
@@ -269,12 +338,14 @@ function refreshDashboard() {
                 tbody.innerHTML = data.recent_passages.map(p => {
                     let badge = '<span class="badge badge-danger">Запрещён</span>';
                     if (p.access_status === 'ALLOWED') badge = '<span class="badge badge-success">Допущен</span>';
+                    else if (p.access_status === 'PENDING_OPERATOR') badge = '<span class="badge badge-warning">Ожидает решения</span>';
                     else if (p.access_status === 'RECOGNITION_UNCERTAIN') badge = '<span class="badge badge-warning">Не распознан</span>';
                     const edited = p.is_edited ? ' <span class="badge badge-warning">ред.</span>' : '';
                     return `<tr>
                         <td class="plate-text">${escapeHtml(p.plate)}${edited}</td>
                         <td>${badge}</td>
-                        <td>${escapeHtml(p.access_reason || '—')}</td>
+                        <td>${escapeHtml(p.direction || 'UNKNOWN')}</td>
+                        <td class="sub-note">${escapeHtml(p.operator_name || '—')}</td>
                         <td>${escapeHtml(p.created_at)}</td>
                     </tr>`;
                 }).join('');

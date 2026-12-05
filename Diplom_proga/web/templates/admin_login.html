@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Вход администратора — Доступ к логам{% endblock %}
+
+{% block content %}
+<div class="auth-card card">
+    <h1>Авторизация администратора</h1>
+    <p class="sub-note" style="margin-bottom: 1rem;">
+        Доступ к просмотру технических логов и журнала аудита разрешён только администратору.
+    </p>
+    <form method="POST" class="form">
+        <input type="hidden" name="next" value="{{ next_url }}">
+        <div class="form-group">
+            <label for="username">Логин администратора</label>
+            <input type="text" id="username" name="username" required autofocus placeholder="admin" class="input">
+        </div>
+        <div class="form-group">
+            <label for="password">Пароль</label>
+            <input type="password" id="password" name="password" required placeholder="Введите пароль" class="input">
+        </div>
+        <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Войти</button>
+            <a href="{{ url_for('index') }}" class="btn">На главную</a>
+        </div>
+    </form>
+</div>
+{% endblock %}

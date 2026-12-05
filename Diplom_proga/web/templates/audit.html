@@ -1,18 +1,35 @@
 {% extends "base.html" %}
-{% block title %}Аудит и системные логи{% endblock %}
+{% block title %}Аудит и системные логи (Администратор){% endblock %}
 
 {% block content %}
-<h1>Аудит действий и системные логи</h1>
+<div class="page-header">
+    <h1>Аудит действий и системные логи</h1>
+    <div class="header-actions">
+        <form method="POST" action="{{ url_for('admin_cleanup_logs') }}" class="inline">
+            <button class="btn btn-warning btn-sm">Очистить тех. логи старше {{ retention_days }} дн.</button>
+        </form>
+        <form method="POST" action="{{ url_for('admin_logout') }}" class="inline">
+            <button class="btn btn-sm">Выйти из режима администратора</button>
+        </form>
+    </div>
+</div>
 
 <div class="card">
+    <p class="sub-note" style="margin-bottom: 0.75rem;">
+        Технический лог (<code>system.log</code>) хранится {{ retention_days }} дней (минимум 7 дней) с автоочисткой,
+        а весь журнал проездов в базе данных сохраняется постоянно.
+    </p>
     <form method="GET" class="filter-form">
         <div class="filter-row">
             <div class="form-group">
                 <label for="entity_type">Тип объекта</label>
                 <select id="entity_type" name="entity_type" class="input">
                     <option value="">Все</option>
-                    <option value="passage" {% if entity_type == 'passage' %}selected{% endif %}>Проезды (ручные правки)</option>
+                    <option value="passage" {% if entity_type == 'passage' %}selected{% endif %}>Проезды (решения и правки)</option>
                     <option value="vehicle" {% if entity_type == 'vehicle' %}selected{% endif %}>База ТС</option>
+                    <option value="shift" {% if entity_type == 'shift' %}selected{% endif %}>Смены дежурных</option>
+                    <option value="territory" {% if entity_type == 'territory' %}selected{% endif %}>Въезд / выезд с территории</option>
+                    <option value="auth" {% if entity_type == 'auth' %}selected{% endif %}>Входы администратора</option>
                     <option value="system" {% if entity_type == 'system' %}selected{% endif %}>Настройки системы</option>
                 </select>
             </div>
@@ -32,11 +49,11 @@
                 <tr>
                     <th>ID</th>
                     <th>Время</th>
+                    <th>Дежурный</th>
                     <th>Объект</th>
                     <th>Действие</th>
                     <th>Поле</th>
-                    <th>Было</th>
-                    <th>Стало</th>
+                    <th>Было → Стало</th>
                     <th>Комментарий</th>
                 </tr>
             </thead>
@@ -45,11 +62,11 @@
                 <tr>
                     <td>{{ log.id }}</td>
                     <td>{{ log.created_at }}</td>
+                    <td class="sub-note">{{ log.operator_name or '—' }}</td>
                     <td>{{ log.entity_type }} #{{ log.entity_id }}</td>
                     <td><span class="badge badge-warning">{{ log.action }}</span></td>
                     <td>{{ log.field_name }}</td>
-                    <td>{{ log.old_value }}</td>
-                    <td><strong>{{ log.new_value }}</strong></td>
+                    <td>{{ log.old_value }} → <strong>{{ log.new_value }}</strong></td>
                     <td>{{ log.comment }}</td>
                 </tr>
                 {% endfor %}

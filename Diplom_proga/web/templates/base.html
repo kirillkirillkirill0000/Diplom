@@ -8,13 +8,17 @@
 </head>
 <body>
     <nav class="navbar">
-        <div class="nav-brand">КПП — Система контроля проезда ТС</div>
+        <div class="nav-brand">КПП — Контроль проезда ТС</div>
         <div class="nav-links">
             <a href="{{ url_for('index') }}">Главная</a>
-            <a href="{{ url_for('vehicles_list') }}">Транспортные средства</a>
-            <a href="{{ url_for('journal') }}">Журнал проездов</a>
-            <a href="{{ url_for('audit_view') }}">Аудит и логи</a>
-            <a href="{{ url_for('settings_view') }}">Настройки и тесты</a>
+            <a href="{{ url_for('vehicles_list') }}">База ТС</a>
+            <a href="{{ url_for('journal') }}">Журнал</a>
+            <a href="{{ url_for('audit_view') }}">Логи и аудит{% if is_admin %} (Админ){% endif %}</a>
+            <a href="{{ url_for('settings_view') }}">Настройки</a>
+        </div>
+        <div class="nav-operator">
+            <span>Дежурный: <strong id="navOperator">{{ active_operator }}</strong></span>
+            <a href="{{ url_for('operator_login') }}" class="nav-btn">Сменить</a>
         </div>
     </nav>
 

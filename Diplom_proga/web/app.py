@@ -1,15 +1,24 @@
 """
-Локальный веб-интерфейс системы контроля проезда (Блоки 5, 20, 25, 26, 27, 39, 40, 41).
-Flask работает только локально на 127.0.0.1:5000.
+Локальный веб-интерфейс системы контроля проезда (127.0.0.1:5000).
+Включает:
+  - Авторизацию дежурного оператора по ФИО (смена поста, отражение в журнале и логах)
+  - Главную панель контроля (живой видеопоток, запрос решения по временным/неизвестным ТС, учёт ВЪЕЗД/ВЫЕЗД)
+  - Управление реестром ТС (постоянный пропуск / временный въезд, запрет дубликатов номеров)
+  - Постоянный журнал проездов с ручной правкой, аудитом и выгрузкой по ГОСТ (Word, PDF, Excel, CSV)
+  - Защищённый паролем администратора раздел аудита и технических логов
 """
 
 import time
 import os
 import logging
-from flask import Flask, render_template, request, redirect, url_for, Response, jsonify, flash
+from flask import (
+    Flask, render_template, request, redirect, url_for,
+    Response, jsonify, flash, session,
+)
 import cv2
 import config
 from access.access_controller import AccessController
+from access.auth import cleanup_old_logs, validate_operator_fio, verify_admin_credentials
 from database.database import Database
 from experiments import ExperimentComparator
 from filtering.normalizer import PlateNormalizer
@@ -25,6 +34,14 @@ app.secret_key = "local-vehicle-access-system-secret"
 db = Database()
 normalizer = PlateNormalizer()
 validator = PlateValidator()
+_standalone_operator = "Дежурный Оператор Поста"
+
+
+def _get_active_operator() -> str:
+    system = getattr(app, "_system", None)
+    if system and getattr(system, "active_operator", ""):
+        return system.active_operator
+    return _standalone_operator
 
 
 def _normalize_search_plate(text: str) -> str:
@@ -35,18 +52,21 @@ def _normalize_search_plate(text: str) -> str:
 
 def _audit(entity_type: str, entity_id: str, action: str,
            field_name: str = "", old_val: str = "", new_val: str = "", comment: str = "") -> None:
-    """Записывает событие аудита в SQLite и в system.log."""
+    """Записывает событие аудита в SQLite и в system.log с указанием активного дежурного."""
+    op = _get_active_operator()
     try:
-        db.add_audit_log(entity_type, entity_id, action, field_name, old_val, new_val, comment)
+        db.add_audit_log(
+            entity_type, entity_id, action, field_name, old_val, new_val, comment, operator_name=op
+        )
     except Exception as e:
         logger.error(f"Ошибка записи аудита в БД: {e}")
     logger.info(
-        f"[AUDIT] {action} | {entity_type}#{entity_id} | {field_name}: '{old_val}' -> '{new_val}' | {comment}"
+        f"[AUDIT] {action} | {entity_type}#{entity_id} | дежурный='{op}' | "
+        f"{field_name}: '{old_val}' -> '{new_val}' | {comment}"
     )
 
 
 def _extract_journal_filters() -> dict:
-    """Извлекает единый набор фильтров журнала из query-параметров."""
     plate_raw = request.args.get("plate", "").strip()
     return {
         "plate_raw": plate_raw,
@@ -72,6 +92,14 @@ def _query_filtered_passages(filters: dict, limit: int = 10000, offset: int = 0)
     )
 
 
+@app.context_processor
+def inject_auth_context():
+    return {
+        "active_operator": _get_active_operator(),
+        "is_admin": bool(session.get("is_admin")),
+    }
+
+
 def generate_video_stream(system):
     """Генератор MJPEG для видеопотока в браузере."""
     while system.running:
@@ -87,6 +115,65 @@ def generate_video_stream(system):
                b"Content-Type: image/jpeg\r\n\r\n" + buffer.tobytes() + b"\r\n")
         time.sleep(0.08)
 
+
+# === Авторизация дежурного и администратора ===
+
+@app.route("/operator/login", methods=["GET", "POST"])
+def operator_login():
+    """Вход / смена дежурного оператора с проверкой корректности ФИО."""
+    global _standalone_operator
+    if request.method == "POST":
+        raw_fio = request.form.get("fio", "")
+        ok, norm_fio, err = validate_operator_fio(raw_fio)
+        if not ok:
+            flash(err, "error")
+            return render_template("operator_login.html", fio_value=raw_fio)
+
+        system = getattr(app, "_system", None)
+        if system:
+            system.set_operator(norm_fio)
+        else:
+            old_op = _standalone_operator
+            _standalone_operator = norm_fio
+            db.add_audit_log(
+                "shift", "operator", "SHIFT_CHANGE", "active_operator",
+                old_op, norm_fio, f"Заступил на пост дежурный: {norm_fio}", operator_name=norm_fio
+            )
+            logger.info(f"[SHIFT] Дежурный на посту: {norm_fio}")
+
+        flash(f"На пост заступил дежурный: {norm_fio}", "success")
+        return redirect(url_for("index"))
+    return render_template("operator_login.html", fio_value="")
+
+
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    """Авторизация администратора для просмотра аудита и системных логов."""
+    next_url = request.args.get("next") or request.form.get("next") or url_for("audit_view")
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        if verify_admin_credentials(username, password):
+            session["is_admin"] = True
+            _audit("auth", username, "ADMIN_LOGIN", "session", "", "active",
+                   "Успешный вход администратора для просмотра логов")
+            flash("Вы вошли в режим администратора", "success")
+            return redirect(next_url)
+
+        logger.warning(f"[AUDIT] Неудачная попытка входа администратора (логин='{username}', дежурный='{_get_active_operator()}')")
+        flash("Неверный логин или пароль администратора", "error")
+    return render_template("admin_login.html", next_url=next_url)
+
+
+@app.route("/admin/logout", methods=["POST"])
+def admin_logout():
+    session.pop("is_admin", None)
+    _audit("auth", "admin", "ADMIN_LOGOUT", "session", "active", "", "Выход из режима администратора")
+    flash("Режим администратора завершён", "success")
+    return redirect(url_for("index"))
+
+
+# === Главная панель и решения дежурного ===
 
 @app.route("/")
 def index():
@@ -105,9 +192,10 @@ def index():
         stats=stats,
         active_parking=active_parking,
         closed_parking=closed_parking,
+        pending_decision=getattr(system, "pending_decision", None) if system else None,
         debug_enabled=debug_enabled,
         plate_type_labels=config.PLATE_TYPE_LABELS,
-        parking_enabled=getattr(config, "PARKING_MODE_ENABLED", True),
+        territory_enabled=getattr(config, "TERRITORY_TRACKING_ENABLED", True),
     )
 
 
@@ -136,49 +224,134 @@ def toggle_debug():
     return jsonify({"enabled": False, "error": "Система видеоконтроля не запущена"})
 
 
+@app.route("/api/resolve_decision", methods=["POST"])
+def resolve_decision():
+    """
+    Обрабатывает решение дежурного по временному или неизвестному ТС:
+      - allow_once:      разрешить разовый проезд (с учётом ВЪЕЗД/ВЫЕЗД)
+      - allow_permanent: добавить в базу как постоянное ТС и пропустить
+      - deny:            отказать в проезде
+    """
+    data = request.get_json(silent=True) or request.form
+    action = (data.get("action") or "").strip()
+    raw_plate = (data.get("plate") or "").strip()
+    passage_id = data.get("passage_id")
+    op = _get_active_operator()
+
+    plate = normalizer.full_normalize(raw_plate)
+    if not plate or not validator.is_valid_format(plate):
+        return jsonify({"ok": False, "error": f"Некорректный номер: {raw_plate}"}), 400
+
+    system = getattr(app, "_system", None)
+
+    if action == "deny":
+        reason = f"Отказано дежурным оператором ({op})"
+        if passage_id:
+            db.resolve_pending_passage(int(passage_id), "DENIED", reason, operator_name=op)
+        if system:
+            with system._state_lock:
+                system.pending_decision = None
+                if system.latest_result and system.latest_result.get("plate") == plate:
+                    system.latest_result["access_status"] = "DENIED"
+                    system.latest_result["access_reason"] = reason
+        _audit("passage", str(passage_id or plate), "OPERATOR_DENY", "access_status", "PENDING", "DENIED", reason)
+        return jsonify({"ok": True, "status": "DENIED"})
+
+    if action not in ("allow_once", "allow_permanent"):
+        return jsonify({"ok": False, "error": "Неизвестное действие"}), 400
+
+    if action == "allow_permanent":
+        added = db.add_vehicle(
+            plate, f"Добавлено с поста ({op})", access_allowed=1,
+            access_type=config.ACCESS_TYPE_PERMANENT
+        )
+        if not added:
+            db.update_vehicle(plate, access_allowed=1, access_type=config.ACCESS_TYPE_PERMANENT)
+        reason = f"Добавлено в постоянную базу и пропущено дежурным ({op})"
+        _audit("vehicle", plate, "ADD_PERMANENT_FROM_POST", "access_type", "", "PERMANENT", reason)
+    else:
+        reason = f"Временный/разовый проезд разрешён дежурным ({op})"
+
+    # Фиксируем движение ВЪЕЗД / ВЫЕЗД на территории
+    final_dir = "IN"
+    if getattr(config, "TERRITORY_TRACKING_ENABLED", True):
+        mov = db.record_territory_movement(plate, direction="UNKNOWN", passage_id=int(passage_id) if passage_id else None)
+        final_dir = mov["direction"]
+
+    if passage_id:
+        db.resolve_pending_passage(
+            int(passage_id), "ALLOWED", reason, operator_name=op, direction=final_dir
+        )
+    else:
+        db.add_passage(
+            plate=plate, access_status="ALLOWED", access_reason=reason,
+            confidence=100.0, score=100.0, direction=final_dir,
+            plate_type=validator.get_plate_type(plate) or "", operator_name=op
+        )
+
+    if system:
+        with system._state_lock:
+            system.pending_decision = None
+            if system.latest_result and system.latest_result.get("plate") == plate:
+                system.latest_result["access_status"] = "ALLOWED"
+                system.latest_result["access_reason"] = reason
+                system.latest_result["direction"] = final_dir
+
+    _audit("passage", str(passage_id or plate), "OPERATOR_ALLOW", "access_status", "PENDING", "ALLOWED", reason)
+    return jsonify({"ok": True, "status": "ALLOWED", "direction": final_dir})
+
+
 @app.route("/api/quick_allow", methods=["POST"])
 def quick_allow_plate():
-    """Быстрое добавление распознанного номера в базу разрешённых ТС."""
+    """Быстрое добавление номера в постоянную базу и фиксация проезда."""
     data = request.get_json(silent=True) or request.form
+    return _resolve_quick_allow(data)
+
+
+def _resolve_quick_allow(data):
     raw_plate = (data.get("plate") or "").strip()
     plate = normalizer.full_normalize(raw_plate)
     validation = validator.validate(plate)
     if not validation.is_valid:
         return jsonify({"ok": False, "error": f"Некорректный номер: {raw_plate}"}), 400
 
-    desc = (data.get("description") or "Добавлено оператором с главной панели").strip()
-    added = db.add_vehicle(plate, desc, access_allowed=1)
+    op = _get_active_operator()
+    desc = (data.get("description") or f"Добавлено дежурным ({op})").strip()
+    added = db.add_vehicle(plate, desc, access_allowed=1, access_type=config.ACCESS_TYPE_PERMANENT)
     if not added:
-        db.unblock_vehicle(plate)
+        db.update_vehicle(plate, access_allowed=1, access_type=config.ACCESS_TYPE_PERMANENT)
+
+    mov = {"direction": "IN"}
+    if getattr(config, "TERRITORY_TRACKING_ENABLED", True):
+        mov = db.record_territory_movement(plate, direction="UNKNOWN")
 
     pid = db.add_passage_with_id(
         plate=plate,
         access_status="ALLOWED",
-        access_reason="Добавлено в список разрешённых оператором",
+        access_reason=f"Добавлено в постоянный список и пропущено ({op})",
         confidence=100.0,
         score=100.0,
-        direction="IN",
+        direction=mov["direction"],
         plate_type=validation.plate_type or "",
+        operator_name=op,
     )
-    if getattr(config, "PARKING_MODE_ENABLED", True):
-        db.record_parking_movement(plate, direction="IN", passage_id=pid)
-
-    _audit("vehicle", plate, "QUICK_ALLOW", "access_allowed", "0", "1", desc)
+    system = getattr(app, "_system", None)
+    if system:
+        with system._state_lock:
+            system.pending_decision = None
+    _audit("vehicle", plate, "QUICK_ALLOW", "access_allowed", "0", "1", f"passage#{pid}: {desc}")
     return jsonify({"ok": True, "plate": plate})
 
 
 @app.route("/parking/checkout/<int:session_id>", methods=["POST"])
 def parking_checkout(session_id):
-    """Отметка выезда автомобиля с территории с расчётом времени и тарифа."""
-    res = db.close_parking_session_manual(session_id)
+    """Отметка выезда автомобиля с территории с расчётом времени пребывания (без начислений)."""
+    op = _get_active_operator()
+    res = db.close_parking_session_manual(session_id, operator_name=op)
     if res:
-        _audit("parking", res["plate"], "CHECKOUT", "status", "ACTIVE", "CLOSED",
-               f"Выезд: {res['duration_minutes']} мин, к оплате: {res['fee_amount']} BYN")
-        flash(
-            f"ТС {res['plate']}: время на территории {res['duration_minutes']} мин, "
-            f"начислено {res['fee_amount']} BYN",
-            "success",
-        )
+        _audit("territory", res["plate"], "MANUAL_EXIT", "status", "ACTIVE", "CLOSED",
+               f"Отмечен выезд, время на территории: {res['duration_minutes']} мин")
+        flash(f"ТС {res['plate']}: время на территории {res['duration_minutes']} мин", "success")
     else:
         flash("Активная сессия не найдена", "error")
     return redirect(url_for("index"))
@@ -193,6 +366,7 @@ def dashboard_state():
     active_parking = db.get_active_parking_sessions(limit=15)
 
     state = (system.system_state or {}) if system else {}
+    pending = getattr(system, "pending_decision", None) if system else None
     latest = dict(system.latest_result) if (system and system.latest_result) else {
         "plate": "-",
         "display_plate": "—",
@@ -208,6 +382,8 @@ def dashboard_state():
 
     return jsonify({
         "latest": latest,
+        "pending_decision": pending,
+        "active_operator": _get_active_operator(),
         "system_status": state.get("status", "IDLE" if system else "OFFLINE"),
         "lighting": state.get("lighting", "NORMAL"),
         "candidate_plate": state.get("candidate_plate"),
@@ -232,6 +408,7 @@ def latest_result():
             payload["candidate_plate"] = state.get("candidate_plate")
             payload["observations"] = state.get("observations", 0)
             payload["today_stats"] = stats
+            payload["active_operator"] = _get_active_operator()
             return jsonify(payload)
         return jsonify({
             "plate": "-",
@@ -247,6 +424,7 @@ def latest_result():
             "candidate_plate": state.get("candidate_plate"),
             "observations": state.get("observations", 0),
             "today_stats": stats,
+            "active_operator": _get_active_operator(),
         })
     return jsonify({
         "plate": "-",
@@ -260,6 +438,7 @@ def latest_result():
         "system_status": "OFFLINE",
         "lighting": "NORMAL",
         "today_stats": stats,
+        "active_operator": _get_active_operator(),
     })
 
 
@@ -277,6 +456,8 @@ def vehicles_list():
         ]
     for v in vehicles:
         v["type_label"] = validator.get_plate_type_label(v["plate"]) or "Нестандартный"
+        atype = (v.get("access_type") or config.ACCESS_TYPE_PERMANENT).upper()
+        v["access_type_label"] = config.ACCESS_TYPE_LABELS.get(atype, atype)
     return render_template("vehicles.html", vehicles=vehicles, q=q)
 
 
@@ -287,6 +468,7 @@ def vehicle_add():
         plate = normalizer.full_normalize(raw_plate)
         desc = request.form.get("description", "").strip()
         access_allowed = 1 if request.form.get("access_allowed") else 0
+        access_type = request.form.get("access_type", config.ACCESS_TYPE_PERMANENT).strip().upper()
         valid_from = request.form.get("valid_from", "").strip() or None
         valid_until = request.form.get("valid_until", "").strip() or None
 
@@ -299,8 +481,13 @@ def vehicle_add():
             flash(f"Некорректный формат номера '{raw_plate}': {'; '.join(validation.errors)}", "error")
             return redirect(url_for("vehicle_add"))
 
-        if db.add_vehicle(plate, desc, access_allowed, valid_from, valid_until):
-            _audit("vehicle", plate, "CREATE", "plate", "", plate,
+        # Запрет повторного добавления номера (учитывая каноническую форму)
+        if db.get_vehicle(plate):
+            flash(f"ТС с номером {plate} уже существует в базе (повторное добавление запрещено)", "error")
+            return redirect(url_for("vehicle_add"))
+
+        if db.add_vehicle(plate, desc, access_allowed, valid_from, valid_until, access_type=access_type):
+            _audit("vehicle", plate, "CREATE", "access_type", "", access_type,
                    f"Добавлено ТС ({validation.plate_type_label}): {desc or 'без описания'}")
             flash(f"ТС {plate} ({validation.plate_type_label}) добавлено", "success")
         else:
@@ -325,6 +512,7 @@ def vehicle_edit(plate):
 
         desc = request.form.get("description", "").strip()
         access_allowed = 1 if request.form.get("access_allowed") else 0
+        access_type = request.form.get("access_type", config.ACCESS_TYPE_PERMANENT).strip().upper()
         valid_from = request.form.get("valid_from", "").strip() or None
         valid_until = request.form.get("valid_until", "").strip() or None
 
@@ -333,15 +521,16 @@ def vehicle_edit(plate):
             new_plate=new_plate,
             description=desc,
             access_allowed=access_allowed,
+            access_type=access_type,
             valid_from=valid_from,
             valid_until=valid_until,
         )
         if ok:
             _audit("vehicle", new_plate, "UPDATE", "vehicle", plate,
-                   f"{new_plate} (allowed={access_allowed})", f"Обновлено ТС: {desc}")
+                   f"{new_plate} ({access_type}, allowed={access_allowed})", f"Обновлено ТС: {desc}")
             flash(f"ТС {new_plate} обновлено", "success")
         else:
-            flash(f"Не удалось обновить ТС (возможно, номер {new_plate} уже занят)", "error")
+            flash(f"Не удалось обновить ТС: номер {new_plate} уже занят другим ТС", "error")
         return redirect(url_for("vehicles_list"))
     return render_template("vehicle_form.html", vehicle=vehicle, action="edit")
 
@@ -370,7 +559,7 @@ def vehicle_unblock(plate):
     return redirect(url_for("vehicles_list"))
 
 
-# === Журнал проездов, ручная правка и выгрузки по ГОСТ ===
+# === Постоянный журнал проездов, ручная правка и выгрузки по ГОСТ ===
 
 @app.route("/journal")
 def journal():
@@ -423,6 +612,7 @@ def passage_edit(passage_id):
         comment = request.form.get("comment", "").strip()
         recalc_access = request.form.get("recalc_access") == "1"
         direction = request.form.get("direction", "UNKNOWN").strip() or "UNKNOWN"
+        op = _get_active_operator()
 
         if not comment:
             flash("Укажите причину ручной корректировки (обязательно для журнала аудита)", "error")
@@ -450,10 +640,11 @@ def passage_edit(passage_id):
             new_direction=direction,
             new_plate_type=validation.plate_type or "",
             comment=comment,
+            operator_name=op,
         )
         for e in entries:
             logger.warning(
-                f"[AUDIT] MANUAL_EDIT passage#{passage_id} | "
+                f"[AUDIT] MANUAL_EDIT passage#{passage_id} | дежурный='{op}' | "
                 f"{e['field_name']}: '{e['old_value']}' -> '{e['new_value']}' | Причина: {comment}"
             )
         flash(f"Запись #{passage_id} обновлена и зафиксирована в журнале аудита", "success")
@@ -550,10 +741,13 @@ def journal_export_pdf():
     )
 
 
-# === Аудит и системные логи ===
+# === Аудит и системные логи (защищено авторизацией администратора) ===
 
 @app.route("/audit")
 def audit_view():
+    if not session.get("is_admin"):
+        return redirect(url_for("admin_login", next=url_for("audit_view")))
+
     entity_type = request.args.get("entity_type", "").strip()
     logs = db.get_audit_logs(entity_type=entity_type or None, limit=150)
 
@@ -571,7 +765,20 @@ def audit_view():
         logs=logs,
         entity_type=entity_type,
         system_log_lines=system_log_lines,
+        retention_days=getattr(config, "LOG_RETENTION_DAYS", 14),
     )
+
+
+@app.route("/admin/logs/cleanup", methods=["POST"])
+def admin_cleanup_logs():
+    if not session.get("is_admin"):
+        return redirect(url_for("admin_login", next=url_for("audit_view")))
+    days = getattr(config, "LOG_RETENTION_DAYS", 14)
+    removed = cleanup_old_logs(config.LOG_FILE, days)
+    _audit("system", "logs", "CLEANUP_OLD_LOGS", "retention_days", "", str(days),
+           f"Очистка технических логов старше {days} дн. (удалено строк/файлов: {removed})")
+    flash(f"Технические логи старше {days} дней очищены (удалено элементов: {removed}). Журнал проездов в БД сохранён.", "success")
+    return redirect(url_for("audit_view"))
 
 
 # === Настройки и экспериментальное сравнение ===
@@ -586,22 +793,20 @@ def settings_view():
             min_score = max(0.0, min(100.0, float(request.form.get("min_score", config.MIN_SCORE))))
             cooldown = max(1.0, float(request.form.get("duplicate_cooldown_sec", config.DUPLICATE_COOLDOWN_SEC)))
             direction_enabled = request.form.get("direction_enabled") == "1"
-            parking_enabled = request.form.get("parking_mode_enabled") == "1"
-            free_min = max(0, int(request.form.get("parking_free_minutes", config.PARKING_FREE_MINUTES)))
-            hourly_rate = max(0.0, float(request.form.get("parking_hourly_rate_byn", config.PARKING_HOURLY_RATE_BYN)))
+            territory_enabled = request.form.get("territory_tracking_enabled") == "1"
+            retention_days = max(7, int(request.form.get("log_retention_days", config.LOG_RETENTION_DAYS)))
 
             old_summary = (
                 f"count={config.MIN_CONFIRMATION_COUNT}, score={config.MIN_SCORE}, "
                 f"cooldown={config.DUPLICATE_COOLDOWN_SEC}, dir={config.DIRECTION_ENABLED}, "
-                f"parking={config.PARKING_MODE_ENABLED}, rate={config.PARKING_HOURLY_RATE_BYN}"
+                f"territory={config.TERRITORY_TRACKING_ENABLED}, log_days={config.LOG_RETENTION_DAYS}"
             )
             config.MIN_CONFIRMATION_COUNT = min_count
             config.MIN_SCORE = min_score
             config.DUPLICATE_COOLDOWN_SEC = cooldown
             config.DIRECTION_ENABLED = direction_enabled
-            config.PARKING_MODE_ENABLED = parking_enabled
-            config.PARKING_FREE_MINUTES = free_min
-            config.PARKING_HOURLY_RATE_BYN = hourly_rate
+            config.TERRITORY_TRACKING_ENABLED = territory_enabled
+            config.LOG_RETENTION_DAYS = retention_days
 
             if system:
                 system.stabilizer.min_count = min_count
@@ -609,11 +814,11 @@ def settings_view():
 
             new_summary = (
                 f"count={min_count}, score={min_score}, cooldown={cooldown}, "
-                f"dir={direction_enabled}, parking={parking_enabled}, rate={hourly_rate}"
+                f"dir={direction_enabled}, territory={territory_enabled}, log_days={retention_days}"
             )
             _audit("system", "settings", "UPDATE_SETTINGS", "parameters",
-                   old_summary, new_summary, "Изменение параметров алгоритма через веб-интерфейс")
-            flash("Настройки алгоритма применены и сохранены в аудите", "success")
+                   old_summary, new_summary, "Изменение параметров системы через веб-интерфейс")
+            flash("Настройки системы применены и сохранены в аудите", "success")
         except (ValueError, TypeError) as e:
             flash(f"Ошибка параметров: {e}", "error")
         return redirect(url_for("settings_view"))

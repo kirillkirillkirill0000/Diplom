@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Авторизация дежурного на посту{% endblock %}
+
+{% block content %}
+<div class="auth-card card">
+    <h1>Авторизация дежурного оператора</h1>
+    <p class="sub-note" style="margin-bottom: 1rem;">
+        Укажите полностью Фамилию, Имя и Отчество. Эти данные фиксируются в журнале проездов и системных логах для каждой смены.
+    </p>
+    <form method="POST" class="form">
+        <div class="form-group">
+            <label for="fio">Фамилия Имя Отчество *</label>
+            <input type="text" id="fio" name="fio" required autofocus
+                   value="{{ fio_value or '' }}"
+                   placeholder="Иванов Иван Иванович"
+                   class="input">
+            <small class="form-hint">Ровно 3 слова, только буквы (допускается дефис в двойной фамилии), без цифр и символов.</small>
+        </div>
+        <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Заступить на пост</button>
+            <a href="{{ url_for('index') }}" class="btn">Отмена</a>
+        </div>
+    </form>
+</div>
+{% endblock %}

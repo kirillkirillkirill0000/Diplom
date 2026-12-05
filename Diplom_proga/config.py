@@ -162,10 +162,16 @@ MAX_RECOGNITION_WAIT_SEC = 8.0
 # ===== Защита от дублирования (Блок 17) =====
 DUPLICATE_COOLDOWN_SEC = 10.0  # Блокировка повторного события на 10 секунд
 
-# ===== Режим КПП и учёт времени пребывания =====
-PARKING_MODE_ENABLED = True      # Учёт времени пребывания ТС на территории
-PARKING_FREE_MINUTES = 15        # Бесплатный период (минуты)
-PARKING_HOURLY_RATE_BYN = 2.0    # Тариф парковки (BYN / час после льготного периода)
+# ===== Режим КПП и учёт времени на территории =====
+TERRITORY_TRACKING_ENABLED = True  # Автоматический учёт въезда/выезда и времени на территории
+
+# Типы допуска ТС в базе данных
+ACCESS_TYPE_PERMANENT = "PERMANENT"  # Постоянный — автоматический пропуск
+ACCESS_TYPE_TEMPORARY = "TEMPORARY"  # Временный — запрос подтверждения у дежурного
+ACCESS_TYPE_LABELS = {
+    ACCESS_TYPE_PERMANENT: "Постоянный (автопропуск)",
+    ACCESS_TYPE_TEMPORARY: "Временный (с подтверждением)",
+}
 
 # ===== Бессрочные разрешения (Блок 21) =====
 # Если True — отсутствие valid_until означает бессрочное разрешение
@@ -199,6 +205,14 @@ WEB_HOST = "127.0.0.1"
 WEB_PORT = 5000
 WEB_DEBUG = False
 
-# ===== Логирование =====
+# ===== Логирование и очистка технических логов =====
+# Технический лог (system.log) хранится LOG_RETENTION_DAYS дней (>= 7 дней),
+# а журнал проездов (passages в SQLite) хранится постоянно.
 LOG_LEVEL = "INFO"
 LOG_FILE = os.path.join(BASE_DIR, "system.log")
+LOG_RETENTION_DAYS = 14
+
+# ===== Авторизация администратора (доступ к логам и аудиту) =====
+ADMIN_USERNAME = "admin"
+# Пароль по умолчанию: admin123 (PBKDF2-SHA256)
+ADMIN_PASSWORD_HASH = "pbkdf2:sha256:600000$kzrdxqhsTJFjIP80$7ca239b77bb7189c76c37921178209a34db0fead6a09daefa0fd51b50cb04c84"

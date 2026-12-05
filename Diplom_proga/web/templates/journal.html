@@ -90,6 +90,7 @@
                     <th>Conf.</th>
                     <th>Score</th>
                     <th>Напр.</th>
+                    <th>Дежурный</th>
                     <th>Снимки</th>
                     <th>Время</th>
                     <th>Действия</th>
@@ -122,6 +123,8 @@
                             <span class="badge badge-success">Допущен</span>
                         {% elif p.access_status == 'DENIED' %}
                             <span class="badge badge-danger">Запрещён</span>
+                        {% elif p.access_status == 'PENDING_OPERATOR' %}
+                            <span class="badge badge-warning">Ожидает решения</span>
                         {% elif p.access_status == 'SYSTEM_ERROR' %}
                             <span class="badge badge-warning">Ошибка системы</span>
                         {% elif p.access_status == 'RECOGNITION_UNCERTAIN' %}
@@ -134,6 +137,7 @@
                     <td>{{ "%.0f%%"|format(p.confidence) if p.confidence else '—' }}</td>
                     <td>{{ "%.1f"|format(p.score) if p.score else '—' }}</td>
                     <td>{{ p.direction or 'UNKNOWN' }}</td>
+                    <td class="sub-note">{{ p.operator_name or '—' }}</td>
                     <td class="actions">
                         {% if p.image_path %}
                             <button type="button" class="btn btn-sm"
@@ -148,7 +152,7 @@
                 </tr>
                 {% endfor %}
                 {% if not passages %}
-                <tr><td colspan="11" class="sub-note">По заданным фильтрам событий не найдено.</td></tr>
+                <tr><td colspan="12" class="sub-note">По заданным фильтрам событий не найдено.</td></tr>
                 {% endif %}
             </tbody>
         </table>

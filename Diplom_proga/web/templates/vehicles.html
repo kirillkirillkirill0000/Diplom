@@ -1,9 +1,9 @@
 {% extends "base.html" %}
-{% block title %}Транспортные средства{% endblock %}
+{% block title %}База транспортных средств{% endblock %}
 
 {% block content %}
 <div class="page-header">
-    <h1>Транспортные средства</h1>
+    <h1>База транспортных средств</h1>
     <a href="{{ url_for('vehicle_add') }}" class="btn btn-primary">+ Добавить ТС</a>
 </div>
 
@@ -29,10 +29,10 @@
                 <tr>
                     <th>Номер</th>
                     <th>Категория</th>
+                    <th>Тип допуска</th>
                     <th>Описание</th>
-                    <th>Доступ</th>
-                    <th>Действует с</th>
-                    <th>Действует до</th>
+                    <th>Статус</th>
+                    <th>Действует с / до</th>
                     <th>Действия</th>
                 </tr>
             </thead>
@@ -41,6 +41,13 @@
                 <tr>
                     <td class="plate-text">{{ v.plate }}</td>
                     <td><span class="badge badge-info">{{ v.type_label }}</span></td>
+                    <td>
+                        {% if v.access_type == 'TEMPORARY' %}
+                            <span class="badge badge-warning">Временный (подтверждение)</span>
+                        {% else %}
+                            <span class="badge badge-success">Постоянный (автопропуск)</span>
+                        {% endif %}
+                    </td>
                     <td>{{ v.description or '—' }}</td>
                     <td>
                         {% if v.access_allowed %}
@@ -49,8 +56,7 @@
                             <span class="badge badge-danger">Заблокирован</span>
                         {% endif %}
                     </td>
-                    <td>{{ v.valid_from or 'Бессрочно' }}</td>
-                    <td>{{ v.valid_until or 'Бессрочно' }}</td>
+                    <td>{{ v.valid_from or 'Бессрочно' }} — {{ v.valid_until or 'Бессрочно' }}</td>
                     <td class="actions">
                         <a href="{{ url_for('vehicle_edit', plate=v.plate) }}" class="btn btn-sm">Изменить</a>
                         {% if v.access_allowed %}

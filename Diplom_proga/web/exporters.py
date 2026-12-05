@@ -16,6 +16,7 @@ import config
 STATUS_RU = {
     "ALLOWED": "Допущен",
     "DENIED": "Запрещён",
+    "PENDING_OPERATOR": "Ожидает решения",
     "RECOGNITION_UNCERTAIN": "Не распознан",
     "SYSTEM_ERROR": "Ошибка системы",
 }
@@ -81,6 +82,7 @@ def _format_rows(passages: list[dict]) -> list[list[str]]:
         score = f"{p['score']:.1f}" if p.get("score") else "—"
         metrics = f"{conf} / {score}"
         direction = p.get("direction") or "UNKNOWN"
+        operator = p.get("operator_name") or "—"
         created = p.get("created_at") or "—"
         rows.append([
             str(idx),
@@ -91,6 +93,7 @@ def _format_rows(passages: list[dict]) -> list[list[str]]:
             reason,
             metrics,
             str(direction),
+            str(operator),
         ])
     return rows
 
@@ -117,12 +120,13 @@ def export_csv(passages: list[dict]) -> bytes:
     writer = csv.writer(output, delimiter=";")
     writer.writerow([
         "ID", "Номер", "Тип ТС", "Статус", "Причина", "Уверенность (%)",
-        "Оценка", "Направление", "Исправлен вручную", "Исходный номер", "Время"
+        "Оценка", "Направление", "Дежурный", "Исправлен вручную", "Исходный номер", "Время"
     ])
     for p in passages:
         writer.writerow([
             p["id"], p["plate"], p.get("plate_type") or "", p["access_status"],
             p["access_reason"], p["confidence"], p["score"], p["direction"],
+            p.get("operator_name") or "",
             "Да" if p.get("is_edited") else "Нет",
             p.get("original_plate") or "",
             p["created_at"],
@@ -165,21 +169,21 @@ def export_excel(passages: list[dict], plate: str = None,
     font_cell = Font(name="Times New Roman", size=10, color="000000")
     hdr_fill = PatternFill(start_color="EFEFEF", end_color="EFEFEF", fill_type="solid")
 
-    ws.merge_cells("A1:H1")
+    ws.merge_cells("A1:I1")
     ws["A1"] = meta["title"]
     ws["A1"].font = font_title
     ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
 
-    ws.merge_cells("A2:H2")
+    ws.merge_cells("A2:I2")
     ws["A2"] = f"Период: {meta['period']} | Фильтры: {meta['filters']}"
     ws["A2"].font = font_meta
 
-    ws.merge_cells("A3:H3")
+    ws.merge_cells("A3:I3")
     ws["A3"] = f"Сформировано: {meta['generated_at']} | {meta['stats_line']}"
     ws["A3"].font = font_meta
 
     headers = ["№", "Дата и время", "Гос. номер", "Категория ТС",
-               "Решение", "Причина / примечание", "Увер. / Score", "Напр."]
+               "Решение", "Причина / примечание", "Увер. / Score", "Напр.", "Дежурный"]
     header_row = 5
     for col_idx, text in enumerate(headers, 1):
         c = ws.cell(row=header_row, column=col_idx, value=text)
@@ -200,11 +204,11 @@ def export_excel(passages: list[dict], plate: str = None,
             c.alignment = Alignment(horizontal=horiz, vertical="center", wrap_text=True)
 
     sign_row = header_row + len(rows) + 2
-    ws.merge_cells(f"A{sign_row}:H{sign_row}")
+    ws.merge_cells(f"A{sign_row}:I{sign_row}")
     ws[f"A{sign_row}"] = "Ответственное лицо (оператор КПП): __________________ / __________________ /"
     ws[f"A{sign_row}"].font = font_meta
 
-    widths = {"A": 6, "B": 19, "C": 14, "D": 21, "E": 15, "F": 44, "G": 14, "H": 10}
+    widths = {"A": 5, "B": 19, "C": 13, "D": 20, "E": 15, "F": 38, "G": 13, "H": 9, "I": 24}
     for col_letter, width in widths.items():
         ws.column_dimensions[col_letter].width = width
 
@@ -322,9 +326,9 @@ def export_word(passages: list[dict], plate: str = None,
 
     doc.add_paragraph().paragraph_format.space_after = Pt(4)
 
-    headers = ["№ п/п", "Дата и время", "Гос. номер", "Категория ТС",
-               "Решение", "Причина / примечание", "Увер. / Score", "Напр."]
-    col_widths_mm = [12, 34, 24, 34, 24, 82, 24, 18]  # Сумма = 252 мм (297 - 30 - 15)
+    headers = ["№", "Дата и время", "Гос. номер", "Категория ТС",
+               "Решение", "Причина / примечание", "Увер. / Score", "Напр.", "Дежурный"]
+    col_widths_mm = [10, 32, 22, 30, 22, 66, 22, 16, 32]  # Сумма = 252 мм (297 - 30 - 15)
 
     table = doc.add_table(rows=1 + max(len(rows), 1), cols=len(headers))
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -418,11 +422,12 @@ def export_pdf(passages: list[dict], plate: str = None,
             f"<td>{html.escape(r[5])}</td>"
             f"<td class='c'>{html.escape(r[6])}</td>"
             f"<td class='c'>{html.escape(r[7])}</td>"
+            f"<td>{html.escape(r[8])}</td>"
             "</tr>"
             for r in rows
         )
     else:
-        body_rows_html = "<tr><td colspan='8' class='c'>За выбранный период записей не найдено.</td></tr>"
+        body_rows_html = "<tr><td colspan='9' class='c'>За выбранный период записей не найдено.</td></tr>"
 
     fonts_dir = r"C:\Windows\Fonts"
     has_times = os.path.exists(os.path.join(fonts_dir, "times.ttf"))
@@ -484,14 +489,15 @@ def export_pdf(passages: list[dict], plate: str = None,
         <table>
             <thead>
                 <tr>
-                    <th style="width: 5%;">№</th>
-                    <th style="width: 13%;">Дата и время</th>
-                    <th style="width: 10%;">Гос. номер</th>
-                    <th style="width: 13%;">Категория ТС</th>
+                    <th style="width: 4%;">№</th>
+                    <th style="width: 12%;">Дата и время</th>
+                    <th style="width: 9%;">Гос. номер</th>
+                    <th style="width: 12%;">Категория ТС</th>
                     <th style="width: 10%;">Решение</th>
-                    <th style="width: 32%;">Причина / примечание</th>
-                    <th style="width: 10%;">Увер. / Score</th>
-                    <th style="width: 7%;">Напр.</th>
+                    <th style="width: 26%;">Причина / примечание</th>
+                    <th style="width: 9%;">Увер. / Score</th>
+                    <th style="width: 6%;">Напр.</th>
+                    <th style="width: 12%;">Дежурный</th>
                 </tr>
             </thead>
             <tbody>

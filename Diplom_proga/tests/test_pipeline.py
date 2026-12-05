@@ -17,7 +17,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from access.access_controller import AccessController
+import config
+from access.access_controller import AccessController, AccessDecision
+from access.auth import cleanup_old_logs, validate_operator_fio, verify_admin_credentials
 from database.database import Database
 from detection.plate_detector import PlateDetector
 from filtering.normalizer import PlateNormalizer
@@ -314,9 +316,102 @@ class TestWebRoutesAndAuditUI(unittest.TestCase):
         self.assertEqual(updated["plate"], "Е123АВ7")
         self.assertEqual(updated["access_status"], "ALLOWED")
 
+        # Без авторизации администратора /audit перенаправляет на вход
+        unauth_resp = self.client.get("/audit")
+        self.assertEqual(unauth_resp.status_code, 302)
+        self.assertIn("/admin/login", unauth_resp.headers.get("Location", ""))
+
+        # После входа администратора /audit открывается и показывает запись
+        login_resp = self.client.post(
+            "/admin/login",
+            data={"username": config.ADMIN_USERNAME, "password": "admin123"},
+            follow_redirects=True,
+        )
+        self.assertEqual(login_resp.status_code, 200)
         audit_resp = self.client.get("/audit")
         self.assertEqual(audit_resp.status_code, 200)
         self.assertIn("Е123АВ7", audit_resp.data.decode("utf-8"))
+
+    def test_duplicate_plate_and_temporary_vehicle_routes(self):
+        r1 = self.client.post(
+            "/vehicles/add",
+            data={
+                "plate": "1234 ab-7",
+                "description": "Постоянный пропуск",
+                "access_type": config.ACCESS_TYPE_PERMANENT,
+                "access_allowed": "1",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(len(self.test_db.get_all_vehicles()), 1)
+
+        # Повторное добавление того же номера в другой раскладке отклоняется
+        r_dup = self.client.post(
+            "/vehicles/add",
+            data={
+                "plate": "1234АВ7",
+                "description": "Дубликат",
+                "access_type": config.ACCESS_TYPE_TEMPORARY,
+                "access_allowed": "1",
+            },
+            follow_redirects=True,
+        )
+        self.assertEqual(r_dup.status_code, 200)
+        self.assertEqual(len(self.test_db.get_all_vehicles()), 1)
+        self.assertIn("уже существует", r_dup.data.decode("utf-8"))
+
+    def test_operator_login_and_pending_decision_flow(self):
+        import web.app as web_module
+        orig_op = web_module._standalone_operator
+        try:
+            r_op = self.client.post(
+                "/operator/login",
+                data={"fio": "сидоров  пётр николаевич"},
+                follow_redirects=True,
+            )
+            self.assertEqual(r_op.status_code, 200)
+            self.assertEqual(web_module._get_active_operator(), "Сидоров Пётр Николаевич")
+
+            self.test_db.add_passage(
+                "Е123АВ7", "PENDING_OPERATOR", "Временный въезд",
+                direction="UNKNOWN", plate_type="EV", operator_name="Сидоров Пётр Николаевич"
+            )
+            pid = self.test_db.get_passages()[0]["id"]
+
+            r_allow = self.client.post(
+                "/api/resolve_decision",
+                json={"action": "allow_once", "plate": "E123AB7", "passage_id": pid},
+            )
+            self.assertEqual(r_allow.status_code, 200)
+            payload = r_allow.get_json()
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["status"], "ALLOWED")
+            self.assertEqual(payload["direction"], "IN")
+
+            updated = self.test_db.get_passage_by_id(pid)
+            self.assertEqual(updated["access_status"], "ALLOWED")
+            self.assertEqual(updated["operator_name"], "Сидоров Пётр Николаевич")
+            self.assertTrue(self.test_db.is_on_territory("Е123АВ7"))
+
+            # Второй проезд того же номера (allow_permanent) закрывает въезд как ВЫЕЗД
+            self.test_db.add_passage(
+                "Е123АВ7", "PENDING_OPERATOR", "Второй проезд",
+                direction="UNKNOWN", plate_type="EV", operator_name="Сидоров Пётр Николаевич"
+            )
+            pid2 = self.test_db.get_passages()[0]["id"]
+            r_exit = self.client.post(
+                "/api/resolve_decision",
+                json={"action": "allow_permanent", "plate": "Е123АВ7", "passage_id": pid2},
+            )
+            self.assertEqual(r_exit.status_code, 200)
+            self.assertEqual(r_exit.get_json()["direction"], "OUT")
+            self.assertFalse(self.test_db.is_on_territory("Е123АВ7"))
+            v = self.test_db.get_vehicle("Е123АВ7")
+            self.assertIsNotNone(v)
+            self.assertEqual(v["access_type"], config.ACCESS_TYPE_PERMANENT)
+        finally:
+            web_module._standalone_operator = orig_op
 
     def test_settings_and_export_csv(self):
         self.test_db.add_passage("1234АВ7", "ALLOWED", "В базе", confidence=91.5, score=84.2)
@@ -386,25 +481,95 @@ class TestWebRoutesAndAuditUI(unittest.TestCase):
         self.assertIn("1234АВ7", xls_values)
 
 
-class TestParkingAndConsensus(unittest.TestCase):
-    """Тесты учёта парковочных сессий и анти-ничьей стабилизатора."""
+class TestTerritoryAuthAndConsensus(unittest.TestCase):
+    """Тесты учёта времени на территории, доступа (постоянный/временный), авторизации и консенсуса."""
 
-    def test_parking_entry_exit_and_fee(self):
+    def test_territory_auto_in_out_toggle_without_fees(self):
         db = Database(":memory:")
         t0 = 1_700_000_000.0
-        r_in = db.record_parking_movement("1234АВ7", direction="IN", passage_id=1, timestamp=t0)
+        r_in = db.record_territory_movement("1234АВ7", direction="UNKNOWN", passage_id=1, timestamp=t0)
         self.assertEqual(r_in["action"], "ENTRY")
+        self.assertEqual(r_in["direction"], "IN")
         self.assertEqual(len(db.get_active_parking_sessions()), 1)
 
-        # Выезд через 75 минут (15 бесплатных минут + 60 платных = 2.00 BYN)
-        r_out = db.record_parking_movement(
-            "1234АВ7", direction="OUT", passage_id=2,
-            timestamp=t0 + 75 * 60, free_minutes=15, hourly_rate=2.0
+        # Следующий проезд того же номера (даже в латинице) автоматически считается ВЫЕЗДОМ
+        r_out = db.record_territory_movement(
+            "1234 ab-7", direction="UNKNOWN", passage_id=2, timestamp=t0 + 75 * 60
         )
         self.assertEqual(r_out["action"], "EXIT")
+        self.assertEqual(r_out["direction"], "OUT")
         self.assertEqual(r_out["duration_minutes"], 75.0)
-        self.assertEqual(r_out["fee_amount"], 2.0)
+        self.assertNotIn("fee_amount", r_out)
         self.assertEqual(len(db.get_active_parking_sessions()), 0)
+
+    def test_duplicate_plate_prevention_across_variants(self):
+        db = Database(":memory:")
+        self.assertTrue(db.add_vehicle("1234АВ7", "Служебная", 1, access_type=config.ACCESS_TYPE_PERMANENT))
+        self.assertFalse(db.add_vehicle("1234 ab-7", "Повтор", 1, access_type=config.ACCESS_TYPE_TEMPORARY))
+        self.assertEqual(len(db.get_all_vehicles()), 1)
+
+    def test_access_controller_permanent_vs_temporary(self):
+        db = Database(":memory:")
+        db.add_vehicle("1234АВ7", "Постоянный", 1, access_type=config.ACCESS_TYPE_PERMANENT)
+        db.add_vehicle("Е123АВ7", "Временный гость", 1, access_type=config.ACCESS_TYPE_TEMPORARY)
+        ctrl = AccessController(db)
+
+        d_perm = ctrl.check_access("1234АВ7")
+        self.assertEqual(d_perm.status, AccessDecision.ALLOWED)
+        self.assertTrue(d_perm.is_allowed)
+        self.assertFalse(d_perm.is_pending)
+
+        d_temp = ctrl.check_access("Е123АВ7")
+        self.assertEqual(d_temp.status, AccessDecision.PENDING_OPERATOR)
+        self.assertFalse(d_temp.is_allowed)
+        self.assertTrue(d_temp.is_pending)
+
+        d_unk = ctrl.check_access("0001НЕ7")
+        self.assertEqual(d_unk.status, AccessDecision.DENIED)
+        self.assertFalse(d_unk.is_allowed)
+        self.assertFalse(d_unk.is_pending)
+
+    def test_validate_operator_fio_and_admin_auth(self):
+        ok, norm, err = validate_operator_fio("  иванов   сергей  петрович ")
+        self.assertTrue(ok, msg=err)
+        self.assertEqual(norm, "Иванов Сергей Петрович")
+
+        ok2, norm2, err2 = validate_operator_fio("петров-водкин кузьма сергеевич")
+        self.assertTrue(ok2, msg=err2)
+        self.assertEqual(norm2, "Петров-Водкин Кузьма Сергеевич")
+
+        for bad in ("", "Иванов Сергей", "Иванов1 Сергей Петрович", "А Б В", "Иванов Сергей Петрович Лишнее"):
+            ok_bad, _, _ = validate_operator_fio(bad)
+            self.assertFalse(ok_bad, msg=f"Должно отклоняться: {bad!r}")
+
+        self.assertTrue(verify_admin_credentials(config.ADMIN_USERNAME, "admin123"))
+        self.assertFalse(verify_admin_credentials(config.ADMIN_USERNAME, "wrong"))
+        self.assertFalse(verify_admin_credentials("other", "admin123"))
+
+    def test_log_retention_cleanup(self):
+        import tempfile
+        from datetime import timedelta
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "system.log")
+            old_rotated = os.path.join(tmpdir, "system.log.2020-01-01")
+            with open(old_rotated, "w", encoding="utf-8") as f:
+                f.write("2020-01-01 10:00:00 [INFO] old rotated\n")
+
+            old_date = (datetime.now() - timedelta(days=20)).strftime("%Y-%m-%d %H:%M:%S")
+            today_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(f"{old_date} [INFO] old entry\n")
+                f.write("continuation of old entry\n")
+                f.write(f"{today_date} [INFO] fresh entry\n")
+
+            removed = cleanup_old_logs(log_path, retention_days=14)
+            self.assertGreaterEqual(removed, 2)
+            self.assertFalse(os.path.exists(old_rotated))
+            with open(log_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertNotIn("old entry", content)
+            self.assertIn("fresh entry", content)
 
     def test_stabilizer_blocks_tie_until_consensus(self):
         stab = PlateStabilizer()

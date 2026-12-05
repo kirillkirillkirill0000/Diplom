@@ -25,6 +25,7 @@ class PassageEvent:
     direction: str = "UNKNOWN"
     processing_time: float = 0.0
     plate_type: str = ""
+    operator_name: str = ""
 
     @property
     def is_allowed(self) -> bool:
@@ -35,6 +36,7 @@ class PassageEvent:
         return {
             "ALLOWED": "ДОПУЩЕН",
             "DENIED": "ЗАПРЕЩЁН",
+            "PENDING_OPERATOR": "ОЖИДАЕТ РЕШЕНИЯ",
             "SYSTEM_ERROR": "ОШИБКА",
             "RECOGNITION_UNCERTAIN": "НЕ РАСПОЗНАН",
         }.get(self.access_status, self.access_status)
@@ -52,4 +54,5 @@ class PassageEvent:
             "direction": self.direction,
             "processing_time": self.processing_time,
             "plate_type": self.plate_type,
+            "operator_name": self.operator_name,
         }

@@ -24,14 +24,9 @@
                        name="duplicate_cooldown_sec" value="{{ config.DUPLICATE_COOLDOWN_SEC }}" class="input">
             </div>
             <div class="form-group">
-                <label for="parking_free_minutes">Бесплатное время парковки (мин)</label>
-                <input type="number" min="0" max="1440" id="parking_free_minutes"
-                       name="parking_free_minutes" value="{{ config.PARKING_FREE_MINUTES }}" class="input">
-            </div>
-            <div class="form-group">
-                <label for="parking_hourly_rate_byn">Тариф парковки (BYN / час)</label>
-                <input type="number" step="0.1" min="0" max="100" id="parking_hourly_rate_byn"
-                       name="parking_hourly_rate_byn" value="{{ config.PARKING_HOURLY_RATE_BYN }}" class="input">
+                <label for="log_retention_days">Срок хранения тех. логов (дней, минимум 7)</label>
+                <input type="number" min="7" max="365" id="log_retention_days"
+                       name="log_retention_days" value="{{ config.LOG_RETENTION_DAYS }}" class="input">
             </div>
             <div class="form-group">
                 <label>
@@ -42,9 +37,9 @@
             </div>
             <div class="form-group">
                 <label>
-                    <input type="checkbox" name="parking_mode_enabled" value="1"
-                           {% if config.PARKING_MODE_ENABLED %}checked{% endif %}>
-                    Учёт времени пребывания ТС на территории (парковка)
+                    <input type="checkbox" name="territory_tracking_enabled" value="1"
+                           {% if config.TERRITORY_TRACKING_ENABLED %}checked{% endif %}>
+                    Учёт времени пребывания на территории (въезд → следующий проезд = выезд)
                 </label>
             </div>
             <div class="form-actions">
